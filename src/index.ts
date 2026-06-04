@@ -3,6 +3,7 @@ export { SmartHMR, SmartHMRScript, SmartHMRClient } from './client/SmartHMR.js'
 export { getBootstrapScript } from './client/bootstrap.js'
 export { setupVisibilityRefresh } from './client/visibility-refresh.js'
 export { startWatcher } from './server/watcher.js'
+export { printBundleStats } from './server/bundle-stats.js'
 export { RouteMapper, detectAppDir, loadConfig } from './server/route-mapper.js'
 export { DependencyGraph } from './server/dependency-graph.js'
 

@@ -3,7 +3,19 @@
 import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
 import { startWatcher } from '../server/watcher.js'
+import { printBundleStats } from '../server/bundle-stats.js'
 import { DEFAULT_CONFIG } from '../shared/types.js'
+
+/** Is the wrapped command a Next *build* (not a dev server)? Builds skip the
+ * HMR watcher and get a post-build First Load JS table. */
+function isBuildCommand(nextArgs: string[]): boolean {
+  const command = nextArgs[0] ?? ''
+  return (
+    command === 'next-smart-build' ||
+    command.includes('build') ||
+    nextArgs.includes('build')
+  )
+}
 
 /**
  * CLI entry point for next-smart-hmr.
@@ -68,15 +80,27 @@ async function main() {
 
   const rootDir = process.cwd()
 
-  console.log('[smart-hmr] Starting route-aware HMR...')
+  // Standalone subcommand: print the First Load JS table for an existing build
+  // without rebuilding.  Usage: smart-hmr bundle-stats [distDir]
+  if (nextArgs[0] === 'bundle-stats') {
+    await printBundleStats(rootDir, nextArgs[1])
+    process.exit(0)
+  }
 
-  // Start the watcher
+  const buildMode = isBuildCommand(nextArgs)
+
+  // HMR is a dev-server concern — never start the watcher for a build.
   let watcher: { stop: () => void; port: number } | null = null
-  try {
-    watcher = await startWatcher(rootDir, { port, verbose })
-  } catch (err) {
-    console.error('[smart-hmr] Failed to start watcher:', err)
-    console.error('[smart-hmr] Continuing without smart HMR (graceful degradation)')
+  if (buildMode) {
+    console.log('[smart-hmr] Build detected — bundle sizes will print on success.')
+  } else {
+    console.log('[smart-hmr] Starting route-aware HMR...')
+    try {
+      watcher = await startWatcher(rootDir, { port, verbose })
+    } catch (err) {
+      console.error('[smart-hmr] Failed to start watcher:', err)
+      console.error('[smart-hmr] Continuing without smart HMR (graceful degradation)')
+    }
   }
 
   // Spawn the Next.js command
@@ -113,8 +137,16 @@ async function main() {
     process.exit(code ?? 0)
   }
 
-  child.on('exit', (code) => {
-    cleanup(code ?? 0)
+  child.on('exit', async (code) => {
+    const exitCode = code ?? 0
+    if (buildMode && exitCode === 0) {
+      try {
+        await printBundleStats(rootDir)
+      } catch (err) {
+        console.error('[smart-hmr] Failed to print bundle stats:', err)
+      }
+    }
+    cleanup(exitCode)
   })
 
   child.on('error', (err) => {
@@ -139,6 +171,9 @@ EXAMPLES
   smart-hmr next-smart-dev              With next-smart-runner
   smart-hmr --verbose next dev          Debug logging
   smart-hmr --port 3003 next dev        Custom watcher port
+  smart-hmr next-smart-build            Build, then print First Load JS sizes
+  smart-hmr bundle-stats                Print First Load JS for the last build
+  smart-hmr bundle-stats .next-test     Print sizes for a specific distDir
 
 OPTIONS
   --port <number>    Watcher WebSocket port (default: 3002)
