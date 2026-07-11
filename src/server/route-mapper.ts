@@ -9,7 +9,7 @@ import type {
 } from '../shared/types.js'
 import { scanFiles, rescanFile, getFilePathSet } from './scanner.js'
 import { loadPathAliases, type ResolverConfig } from './resolver.js'
-import { discoverRoutes, deriveRouteEntry } from './routes.js'
+import { discoverRoutes, deriveRouteEntry, isLayoutFile } from './routes.js'
 import { DependencyGraph } from './dependency-graph.js'
 
 /**
@@ -131,67 +131,97 @@ export class RouteMapper {
     for (const file of changedFiles) {
       const normalizedPath = normalizePath(file)
 
-      // Config overrides win outright for their files
-      const override = this.overrideFor(normalizedPath)
-      if (override) {
-        realChanges++
-        for (const pattern of override) overridePatterns.add(pattern)
-        continue
-      }
-
-      const previous = this.scannedFiles.get(normalizedPath)
-      const rescan = await rescanFile(normalizedPath)
-
-      // mtime-only bump — content identical, nothing really changed
-      if (rescan && previous && previous.contentHash === rescan.contentHash) {
-        skipped.push(normalizedPath)
-        continue
-      }
-
-      realChanges++
-
-      if (!rescan) {
-        if (!previous) {
-          // Never scanned AND unreadable now — genuinely unknown
-          untraced.push(normalizedPath)
+      // A throwing file must not discard the rest of the batch (audit D16):
+      // isolate per-file, log unconditionally, and treat the file as
+      // untraced so the conservative fallback covers whatever we missed.
+      try {
+        // Config overrides win outright for their files
+        const override = this.overrideFor(normalizedPath)
+        if (override) {
+          realChanges++
+          for (const pattern of override) overridePatterns.add(pattern)
           continue
         }
-        // Deletion: capture the blast radius BEFORE the graph forgets the file
-        const pre = this.graph.getAffectedRouteIds([normalizedPath])
-        for (const id of pre.ids) {
-          affectedIds.add(id)
-          addReasonTo(reasons, id, `imported deleted file ${normalizedPath}`)
+
+        const previous = this.scannedFiles.get(normalizedPath)
+        const rescan = await rescanFile(normalizedPath)
+
+        // mtime-only bump — content identical, nothing really changed
+        if (rescan && previous && previous.contentHash === rescan.contentHash) {
+          skipped.push(normalizedPath)
+          continue
         }
-        this.scannedFiles.delete(normalizedPath)
+
+        realChanges++
+
+        if (!rescan) {
+          if (!previous) {
+            // Never scanned AND unreadable now — genuinely unknown
+            untraced.push(normalizedPath)
+            continue
+          }
+          // Deletion: capture the blast radius AND the direct importers
+          // BEFORE the graph forgets the file
+          const pre = this.graph.getAffectedRouteIds([normalizedPath])
+          for (const id of pre.ids) {
+            affectedIds.add(id)
+            addReasonTo(reasons, id, `imported deleted file ${normalizedPath}`)
+          }
+          const formerImporters = this.graph.getImporters(normalizedPath)
+          this.scannedFiles.delete(normalizedPath)
+          this.resolverConfig.knownFiles = getFilePathSet(this.scannedFiles)
+          this.graph.updateKnownFiles(this.resolverConfig.knownFiles)
+          this.graph.removeFile(normalizedPath)
+          // Re-scan surviving importers so their now-dangling specifiers are
+          // recorded as unresolved — a later recreate of this file then
+          // reconnects their edges via retryUnresolved (audit D2)
+          for (const importer of formerImporters) {
+            const importerScan = this.scannedFiles.get(importer)
+            if (importerScan) this.graph.updateFile(importer, importerScan)
+          }
+          continue
+        }
+
+        const isNewFile = !previous
+        this.scannedFiles.set(normalizedPath, rescan)
         this.resolverConfig.knownFiles = getFilePathSet(this.scannedFiles)
         this.graph.updateKnownFiles(this.resolverConfig.knownFiles)
-        this.graph.removeFile(normalizedPath)
-        continue
-      }
 
-      const isNewFile = !previous
-      this.scannedFiles.set(normalizedPath, rescan)
-      this.resolverConfig.knownFiles = getFilePathSet(this.scannedFiles)
-      this.graph.updateKnownFiles(this.resolverConfig.knownFiles)
-      this.graph.updateFile(normalizedPath, rescan)
-
-      if (isNewFile) {
-        // A new page/route entry's route is derivable from its path alone
-        const derived = deriveRouteEntry(this.appDir, normalizedPath)
-        if (derived) {
-          this.graph.registerRoute(derived)
+        if (isNewFile) {
+          // addFile retries unresolved specifiers graph-wide, reconnecting
+          // importers that referenced this file before it existed (audit D1/D2)
+          this.graph.addFile(normalizedPath, rescan)
+          // A new page/route entry's route is derivable from its path alone
+          const derived = deriveRouteEntry(this.appDir, normalizedPath)
+          if (derived) {
+            this.graph.registerRoute(derived)
+          } else if (
+            isLayoutFile(normalizedPath) &&
+            normalizedPath.startsWith(this.appDir + '/')
+          ) {
+            // Layouts bind by convention, not imports (audit D3)
+            this.graph.registerLayoutFile(normalizedPath)
+          }
+        } else {
+          this.graph.updateFile(normalizedPath, rescan)
         }
-      }
 
-      const result = this.graph.getAffectedRouteIds([normalizedPath])
-      for (const id of result.ids) {
-        affectedIds.add(id)
-        for (const reason of result.reasons.get(id) ?? []) {
-          addReasonTo(reasons, id, reason)
+        const result = this.graph.getAffectedRouteIds([normalizedPath])
+        for (const id of result.ids) {
+          affectedIds.add(id)
+          for (const reason of result.reasons.get(id) ?? []) {
+            addReasonTo(reasons, id, reason)
+          }
         }
-      }
-      for (const unknownFile of result.untraced) {
-        untraced.push(unknownFile)
+        for (const unknownFile of result.untraced) {
+          untraced.push(unknownFile)
+        }
+      } catch (err) {
+        console.error(
+          `[smart-hmr] Failed to process ${normalizedPath} — falling back to '*' for this batch:`,
+          err
+        )
+        untraced.push(normalizedPath)
       }
     }
 
