@@ -21,19 +21,57 @@ function scanSnippet(source: string): Promise<ReturnType<typeof rescanFile>> {
 }
 
 describe('scanner import forms', () => {
-  test('parses static, re-export, bare, and dynamic imports (works today)', async () => {
+  test('parses from-imports, re-exports, and dynamic imports (works today)', async () => {
     const scanned = await scanSnippet([
       `import x from './a'`,
       `import { y } from '@/lib/b'`,
-      `import '@/lib/side-effect'`,
       `export * from './barrel'`,
       `export { z } from './named'`,
       `const m = import('./dynamic')`,
     ].join('\n'))
     const specifiers = scanned!.imports.map(i => i.specifier).sort()
     expect(specifiers).toEqual([
-      './a', './barrel', './dynamic', './named', '@/lib/b', '@/lib/side-effect',
+      './a', './barrel', './dynamic', './named', '@/lib/b',
     ].sort())
+  })
+
+  test('a bare side-effect import parses when no later from-import follows (works today)', async () => {
+    const scanned = await scanSnippet([
+      `import x from './a'`,
+      `import '@/lib/side-effect'`,
+      `export const c = 1`,
+    ].join('\n'))
+    expect(scanned!.imports.map(i => i.specifier)).toContain('@/lib/side-effect')
+  })
+
+  test.failing('a bare side-effect import must survive a LATER from-import (confirmed parser bug, audit 2026-07-11)', async () => {
+    // STATIC_IMPORT_RE's optional from-group is lazy-multiline: for a bare
+    // import it consumes ACROSS LINES until the next 'from', swallowing the
+    // bare specifier (and merging the following import into one match).
+    const scanned = await scanSnippet([
+      `import '@/lib/side-effect'`,
+      `import { y } from '@/lib/b'`,
+    ].join('\n'))
+    const specifiers = scanned!.imports.map(i => i.specifier)
+    expect(specifiers).toContain('@/lib/side-effect')
+    expect(specifiers).toContain('@/lib/b')
+  })
+
+  test.failing('the canonical Next layout shape must keep its global-css edge (confirmed: css edge DROPPED → stale styling everywhere)', async () => {
+    // import './globals.css' first, then from-imports — the exact shape of
+    // virtually every Next root layout. Confirmed captured: ONLY
+    // './providers'; the css specifier is swallowed. Every edit to the
+    // global stylesheet then maps to [] → suppressed in every tab → stale
+    // styling, defeating v1.2.0's css-tracing fix for the most common case.
+    const scanned = await scanSnippet([
+      `import './globals.css'`,
+      `import { Inter } from 'next/font/google'`,
+      `import Providers from './providers'`,
+      `export default function L({children}) { return children }`,
+    ].join('\n'))
+    const specifiers = scanned!.imports.map(i => i.specifier)
+    expect(specifiers).toContain('./globals.css')
+    expect(specifiers).toContain('./providers')
   })
 
   test.failing('parses "export * as ns from" (missed edge → stale)', async () => {

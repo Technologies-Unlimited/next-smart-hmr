@@ -57,7 +57,11 @@ async function startAndConnect(): Promise<void> {
 beforeEach(async () => {
   projectDir = normalizePath(mkdtempSync(join(tmpdir(), 'smart-hmr-e2e-')))
   writeProjectFile('src/app/layout.tsx', `export default function L({children}) { return children }\n`)
+  // Several pages so a single affected page stays under the 75% '*'-collapse
   writeProjectFile('src/app/alpha/page.tsx', `export default function A() { return null }\n`)
+  writeProjectFile('src/app/beta/page.tsx', `export default function B() { return null }\n`)
+  writeProjectFile('src/app/gamma/page.tsx', `export default function G() { return null }\n`)
+  writeProjectFile('src/app/delta/page.tsx', `export default function D() { return null }\n`)
   writeFileSync(join(projectDir, 'tsconfig.json'), JSON.stringify({
     compilerOptions: { paths: { '@/*': ['./src/*'] } },
   }))

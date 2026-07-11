@@ -199,6 +199,31 @@ describe('client interceptor — route matching', () => {
     expect(env.received.length).toBe(1)
   })
 
+  test.failing('[[...optional]] catch-all must match its ZERO-segment base pathname (audit 2026-07-11)', async () => {
+    // ThothOS serves tenant roots from (external-site)/[tenantSlug]/[[...slug]]/page.tsx.
+    // Next serves '/acme' from that page, but the matcher joins the catch-all
+    // segment with a mandatory '/' — '/[tenantSlug]/[[...slug]]' compiles to a
+    // regex requiring a slash after the tenant. A tab on '/acme' is therefore
+    // wrong-suppressed for its own route's changes → silent stale.
+    const env = await bootstrapEnvironment({ pathname: '/acme' })
+    env.broadcastRoutes(['/[tenantSlug]/[[...slug]]'])
+
+    env.sendHMR({ type: 'serverComponentChanges' })
+    expect(env.received.length).toBe(1)
+  })
+
+  test.failing('static patterns must tolerate a trailing slash on the pathname (audit 2026-07-11)', async () => {
+    // The [param] regex branch ends with '/?$' but the static exact-match
+    // branch is strict string equality — under trailingSlash:true (or a
+    // manually typed trailing slash) '/alpha/' never matches '/alpha' →
+    // wrong-suppress on a visible tab (stale).
+    const env = await bootstrapEnvironment({ pathname: '/alpha/' })
+    env.broadcastRoutes(['/alpha'])
+
+    env.sendHMR({ type: 'serverComponentChanges' })
+    expect(env.received.length).toBe(1)
+  })
+
   test('empty routes broadcast ([]) means "affects nothing" — suppresses instead of passing through', async () => {
     const env = await bootstrapEnvironment({ pathname: '/alpha' })
     env.broadcastRoutes([])

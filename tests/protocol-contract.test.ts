@@ -219,4 +219,19 @@ describe('protocol contract vs installed next', () => {
     // (double-filtering could over-suppress).
     expect(hotReloaderApp).toContain('SERVER_COMPONENT_CHANGES')
   })
+
+  test('serverComponentChanges still carries the HMR refresh-hash cookie side-effect (suppression side-channel)', () => {
+    // KNOWN CONSEQUENCE (audit 2026-07-11): Next's SCC handler sets
+    // document.cookie = NEXT_HMR_REFRESH_HASH_COOKIE = message.hash — the
+    // dev cache key for `use cache` / cacheComponents. Suppressing SCC also
+    // suppresses the cookie advance, so a later router.refresh() (our
+    // catch-up) can be served STALE cached content under the old hash.
+    // Any fix must re-apply the newest suppressed hash before refreshing.
+    // This canary fails when Next moves/renames the mechanism — re-audit then.
+    const hotReloaderApp = readFileSync(
+      join(NEXT_DIST, 'client', 'dev', 'hot-reloader', 'app', 'hot-reloader-app.js'),
+      'utf8'
+    )
+    expect(hotReloaderApp).toMatch(/NEXT_HMR_REFRESH_HASH_COOKIE.*=.*message\.hash|document\.cookie.*HMR_REFRESH_HASH/)
+  })
 })

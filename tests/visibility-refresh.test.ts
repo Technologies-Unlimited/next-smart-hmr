@@ -144,4 +144,36 @@ describe('visibility catch-up refresh', () => {
     expect(refreshCount).toBe(0)
     cleanup()
   })
+
+  test.failing('a cancelled catch-up must RESTORE pendingRelevant so the next focus still catches up (audit 2026-07-11)', async () => {
+    // Confirmed defect: the flag is consumed at visibilitychange time, but
+    // the refresh is deferred 300ms; re-hiding within that window cancels
+    // the refresh WITHOUT restoring the flag. The relevant update is now
+    // lost forever — every future focus sees pendingRelevant=false and the
+    // tab stays stale until an unrelated relevant event arrives.
+    const state = {
+      suppressedCount: 1,
+      pendingRelevant: true,
+      debug: false,
+    }
+    ;(globalThis as any).window.__SMART_HMR_STATE__ = state
+    let refreshCount = 0
+    const cleanup = setupVisibilityRefresh(() => {
+      refreshCount++
+    })
+
+    fakeDocument.visibilityState = 'visible'
+    fakeDocument.fireVisibilityChange()
+    fakeDocument.visibilityState = 'hidden'
+    fakeDocument.fireVisibilityChange() // cancels the deferred refresh
+    await settleCatchUpTimer()
+    expect(refreshCount).toBe(0)
+
+    // The tab comes back — the missed relevant update must still catch up
+    fakeDocument.visibilityState = 'visible'
+    fakeDocument.fireVisibilityChange()
+    await settleCatchUpTimer()
+    expect(refreshCount).toBe(1)
+    cleanup()
+  })
 })
