@@ -94,8 +94,9 @@ That's it. Selective HMR is active.
 1. **File watcher** detects saves in `src/` and queries the dependency graph
 2. **Dependency graph** traces imports from the changed file up to route entry points (`page.tsx`, `layout.tsx`)
 3. **WebSocket broadcast** sends affected route patterns to all browser tabs
-4. **Client-side interceptor** (injected via `<SmartHMR />`) wraps the native WebSocket constructor. When Next.js sends a `serverComponentChanges` message, it checks if the current tab's route is affected. If not, the message is silently dropped.
-5. **Visibility catch-up**: if you switch to a tab that had updates suppressed, it auto-refreshes once
+4. **Client-side interceptor** (injected via `<SmartHMR />`) wraps the native WebSocket constructor. When Next.js sends a `serverComponentChanges` message, it checks if the current tab's route is affected. If not, the message is silently dropped. `addedPage` / `removedPage` messages (which stock Next.js reacts to in **every** tab) are gated the same way by the route they name.
+5. **Rolling-union matching**: the interceptor matches against the union of all broadcasts from the last 45s (configurable via `unionWindowMs`), not just the latest one. The watcher socket and Next's HMR socket are independent — a compile can take seconds while broadcasts arrive in milliseconds, so under concurrent editing the push for edit A can arrive after the broadcast for edit B. Last-broadcast-wins mis-filtered exactly that case.
+6. **Visibility catch-up**: hidden tabs suppress all updates. When you switch back to a tab, it refreshes once **only if a suppressed update was actually relevant to its route** — tabs that only suppressed other routes' churn stay untouched.
 
 ### Dependency Resolution
 
@@ -105,9 +106,26 @@ The graph handles:
 - **Layout changes**: `layout.tsx` edit -> all child routes under that layout
 - **Shared dependencies**: traces through the full import chain (e.g., `page.tsx -> client.tsx -> useHook.ts -> graphql-client.ts`)
 - **Barrel re-exports**: `export * from` files are tracked transitively
+- **CSS files**: `.css` / `.module.css` are graph nodes (including `@import` chains), so a style edit refreshes only the routes that import it
+- **New files**: a `page.tsx` / `route.ts` created while the watcher runs registers its route immediately (derived from its path); other new files join the graph via their imports
+- **Deleted / renamed files**: map to their former importers' routes (captured before the graph forgets them)
+- **Dynamic routes**: `[param]` / `[...catchall]` patterns match concrete pathnames in the client (e.g. `/items/[id]` matches `/items/abc123`)
 - **Path aliases**: reads `tsconfig.json` paths (e.g., `@/*` -> `src/*`)
-- **Smart collapsing**: when many routes under a prefix are all affected, collapses to `"/dashboard/**"` patterns
-- **Conservative fallback**: files that can't be traced to specific routes broadcast to all tabs (same as stock Next.js)
+- **Smart collapsing**: when many routes under a prefix are all affected, collapses to `"/dashboard/**"` patterns; `'*'` (all page routes) only when ≥75% of **page** routes are affected
+- **mtime-only bumps**: a rewrite with byte-identical content (e.g. a codegen step calling `utimesSync`) is detected by content hash and broadcasts nothing
+- **Conservative fallback**: only a file the graph knows *nothing* about broadcasts `'*'` to all tabs (the message carries `fallback: true`). A known file whose import walk reaches zero routes broadcasts an empty route set — "this change affects nothing" — instead of refreshing the world.
+
+### Built for multi-agent development
+
+The 1.2.0 semantics exist because of a real workload: one shared `next dev`
+server with several AI agents editing the tree concurrently while a human
+watches other tabs. In that mode, file creations, deletions, css edits, and
+codegen mtime storms are constant — under 1.1.0 each of those broadcast `'*'`
+(25% of all broadcasts in a live capture), and switching to any tab
+force-refreshed it because the catch-up keyed on a nonzero suppressed count
+rather than relevance. All of those paths are now scoped, and the only
+remaining full-tab refreshes are edits that genuinely fan out (root layout,
+shared providers).
 
 ### Graceful Degradation
 
@@ -141,7 +159,7 @@ import { defineConfig } from 'next-smart-hmr'
 
 export default defineConfig({
   port: 3002,                              // watcher WebSocket port
-  debounce: 50,                            // ms to batch rapid edits
+  debounce: 50,                            // ms to batch rapid edits (1s max-wait cap)
   verbose: false,                          // debug logging
   include: ['src/**', 'app/**'],           // directories to watch
   exclude: ['**/*.test.*', '**/__tests__/**'],
@@ -153,12 +171,17 @@ export default defineConfig({
 })
 ```
 
+Note: `debounce` batches — a **larger** value groups **more** concurrent
+edits into one broadcast (the affected routes of the whole batch are
+unioned). A 1s max-wait guarantees a sustained edit stream still flushes.
+
 ### Component Props
 
 ```tsx
 <SmartHMR
-  port={3002}      // watcher WebSocket port (default: 3002)
-  debug={false}    // enable console logging in browser (default: false)
+  port={3002}           // watcher WebSocket port (default: 3002)
+  debug={false}         // enable console logging in browser (default: false)
+  unionWindowMs={45000} // how long a broadcast stays in the matching union (default: 45000)
 />
 ```
 
@@ -185,19 +208,30 @@ While the watcher is running:
 
 ```bash
 curl http://localhost:3002/health
-# {"status":"ok","totalFiles":2158,"totalRoutes":326,"totalEdges":4780,"buildTimeMs":21}
+# {"status":"ok","totalFiles":2301,"totalRoutes":362,"totalEdges":7785,"buildTimeMs":23}
 ```
+
+### Recent Broadcasts (why did my tab refresh?)
+
+```bash
+curl http://localhost:3002/recent
+```
+
+Returns the last 100 broadcasts — changed files, the routes they mapped to,
+whether the batch was a `'*'` fallback (and which file was untraceable), and
+which files were skipped as content-unchanged. This is the first place to
+look when a tab refreshes unexpectedly.
 
 ## Performance
 
-Tested on a production Next.js 16 app with 2,158 source files and 326 routes:
+Tested on a production Next.js 16 app with 2,301 source files and 362 routes:
 
 | Metric | Value |
 |--------|-------|
-| Full graph build | ~20ms |
+| Full graph build | ~25ms |
 | Incremental update (file change) | <10ms |
 | Memory overhead | ~15MB |
-| Dependency edges tracked | 4,780 |
+| Dependency edges tracked | 7,785 |
 
 ## Requirements
 
@@ -212,10 +246,15 @@ Open DevTools console on any page and check:
 
 ```javascript
 window.__SMART_HMR_STATE__
-// { enabled: true, pathname: "/dashboard/...", affectedRoutes: [...], suppressedCount: 0 }
+// { enabled: true, pathname: "/dashboard/...", affectedRoutes: [...],
+//   recent: [{ routes: [...], ts: 1699... }], suppressedCount: 0,
+//   pendingRelevant: false }
 ```
 
 If `enabled` is `true`, the interceptor is active and filtering HMR messages.
+`recent` is the rolling broadcast union used for matching; `pendingRelevant`
+means a relevant update was suppressed while hidden and the tab will catch up
+once on focus.
 
 ## Troubleshooting
 
@@ -223,7 +262,11 @@ If `enabled` is `true`, the interceptor is active and filtering HMR messages.
 
 **All tabs still refreshing**: Check `window.__SMART_HMR_STATE__.enabled` in DevTools. If `false`, the watcher WebSocket isn't connecting. Verify the watcher is running (`curl http://localhost:3002/health`).
 
+**A tab refreshed and you don't know why**: `curl http://localhost:3002/recent` — every broadcast in the last 100 is listed with the files that caused it and the routes it mapped to. Broadcasts flagged `fallback: true` name the untraceable file; give it a `routeOverrides` entry or fix its imports.
+
 **Wrong routes refreshing**: Run with `--verbose` to see which files map to which routes. Use `routeOverrides` in the config file for files the graph can't trace.
+
+**A tab refreshes every time you focus it**: `window.__SMART_HMR_STATE__.pendingRelevant` should be `false` for an idle tab on an untouched route. If it flips `true` constantly, something in that route's import graph really is being edited — `/recent` will show what.
 
 **No effect in production**: Correct. `<SmartHMR />` renders nothing when `NODE_ENV !== 'development'`. The watcher CLI is only for dev.
 
