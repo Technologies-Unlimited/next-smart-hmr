@@ -55,7 +55,10 @@ export function getBootstrapScript(options: {
   var UNION_WINDOW_MS = ${unionWindowMs};
   var HOLD_MS = ${holdMs};
   var MIN_RECENT_KEPT = 3;
-  var HMR_HASH_COOKIE = "__next_hmr_refresh_hash__";
+  // After a broadcast sequence gap, treat relevance as unknown for this long:
+  // the dropped broadcasts' Turbopack pushes are still in flight, and
+  // filtering against a known-incomplete window risks silent staleness
+  var GAP_GRACE_MS = 15000;
 
   var state = {
     enabled: false,
@@ -66,6 +69,7 @@ export function getBootstrapScript(options: {
     pendingRelevant: false,
     lastSuppressedHash: null,
     lastSeq: null,
+    gapGraceUntil: 0,
     debug: ${debug ? 'true' : 'false'}
   };
   window.__SMART_HMR_STATE__ = state;
@@ -146,6 +150,11 @@ export function getBootstrapScript(options: {
   function relevance() {
     if (!state.pathname) return "unknown";
     if (!state.enabled) return "unknown";
+    // A recent sequence gap means broadcasts were LOST — the window is
+    // known-incomplete, so filtering against it risks staleness (re-audit
+    // F2: clearing alone did not degrade to pass-through, because the gap
+    // broadcast itself immediately repopulated the window)
+    if (Date.now() < state.gapGraceUntil) return "unknown";
     pruneRecent();
     if (state.recent.length === 0) return "unknown";
     for (var i = 0; i < state.recent.length; i++) {
@@ -325,15 +334,21 @@ export function getBootstrapScript(options: {
 
         var rel = relevance();
 
-        if (hidden) {
-          // Hidden tabs never react immediately; the visibility catch-up
-          // refreshes them on focus IF a relevant update was missed.
-          return suppress("hidden tab", rel !== "nomatch", msg);
-        }
-
         if (rel === "nomatch") {
           // The push may have beaten the watcher's broadcast — hold briefly
+          // for VISIBLE and HIDDEN tabs alike. Deciding a hidden tab
+          // instantly against a racing window suppressed with
+          // relevant=false, erasing the catch-up debt (re-audit F1); the
+          // hold's decision path evaluates visibility and relevance at
+          // decision time and routes hidden tabs into pendingRelevant.
           return holdMessage(msg, deliver);
+        }
+
+        if (hidden) {
+          // Hidden tabs never react immediately; the visibility catch-up
+          // refreshes them on focus — this branch is match/unknown, so the
+          // update is (possibly) relevant.
+          return suppress("hidden tab", true, msg);
         }
 
         // "match" or "unknown" (graceful degradation) — pass through. Next
@@ -395,8 +410,9 @@ export function getBootstrapScript(options: {
               state.lastSeq !== null &&
               msg.seq > state.lastSeq + 1
             ) {
-              log("Broadcast sequence gap (" + state.lastSeq + " -> " + msg.seq + ") — clearing window");
+              log("Broadcast sequence gap (" + state.lastSeq + " -> " + msg.seq + ") — pass-through grace");
               state.recent = [];
+              state.gapGraceUntil = Date.now() + GAP_GRACE_MS;
             }
             if (typeof msg.seq === "number") state.lastSeq = msg.seq;
 

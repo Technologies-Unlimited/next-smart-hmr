@@ -537,7 +537,17 @@ export async function startWatcher(
       if (debounceTimer) clearTimeout(debounceTimer)
       if (reconcileTimer) clearTimeout(reconcileTimer)
       if (reconcileInterval) clearInterval(reconcileInterval)
-      server.stop()
+      // Force-close connected clients: a graceful stop leaves open sockets
+      // alive, so after a crash-recovery restart every already-open tab
+      // stayed bound to the DEAD instance and never reconnected (re-audit
+      // F3). Closing fires the clients' onclose → reconnect loop → they
+      // find the rebuilt watcher on the same port.
+      for (const client of clients) {
+        try {
+          client.close()
+        } catch {}
+      }
+      server.stop(true)
       console.log('[smart-hmr] Stopped')
     },
   }

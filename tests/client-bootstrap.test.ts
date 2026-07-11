@@ -215,21 +215,42 @@ describe('client interceptor — route matching', () => {
     expect(env.state.suppressedCount).toBe(1)
   })
 
-  test('a broadcast sequence gap clears the window (missed knowledge → pass-through)', async () => {
+  test('a broadcast sequence gap degrades to PASS-THROUGH for a grace period (re-audit F2)', async () => {
     const env = await bootstrapEnvironment({ pathname: '/alpha' })
     env.broadcastRoutes(['/beta'], 1)
-    // seq jumps 1 → 5: broadcasts were missed; the window is incomplete and
-    // suppressing against it risks staleness — degrade to pass-through
+    // seq jumps 1 → 5: broadcasts were dropped; the window is known-
+    // incomplete. Clearing alone was NOT enough (the gap broadcast itself
+    // repopulated the window and strict suppression resumed) — the client
+    // must treat relevance as unknown for a grace period so the dropped
+    // broadcasts' in-flight pushes deliver.
     env.broadcastRoutes(['/gamma'], 5)
-
-    env.sendHMR({ type: 'serverComponentChanges' })
-    // Window was cleared at the gap; only ['/gamma'] remains, which does not
-    // match — but the tab must not be wrongly suppressed against knowledge
-    // that is known-incomplete... the post-gap broadcast rebuilds knowledge,
-    // so /gamma-only → nomatch → held → suppressed. The critical assertion
-    // is the CLEAR: the stale ['/beta'] entry must be gone.
     expect(env.state.recent.length).toBe(1)
     expect(env.state.recent[0].routes).toEqual(['/gamma'])
+    expect(env.state.gapGraceUntil).toBeGreaterThan(Date.now())
+
+    // An SCC for one of the DROPPED edits (affects /alpha, not /gamma)
+    // must pass through, not suppress
+    env.sendHMR({ type: 'serverComponentChanges' })
+    expect(env.received.length).toBe(1)
+  })
+
+  test('a HIDDEN tab also gets the hold window — a racing broadcast still records the catch-up debt (re-audit F1)', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/alpha', holdMs: 100 })
+    env.broadcastRoutes(['/beta']) // fresh non-matching knowledge
+    env.setVisibility(false)
+
+    // Turbopack's push for the /alpha edit beats its broadcast while the
+    // tab is hidden. The old code suppressed instantly with relevant=false
+    // — debt erased, tab stale forever.
+    env.sendHMR({ type: 'serverComponentChanges', hash: 'hx' })
+    expect(env.received.length).toBe(0)
+
+    env.broadcastRoutes(['/alpha']) // the late broadcast lands during the hold
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 50))
+
+    // Hidden → never delivered, but the debt IS recorded for focus catch-up
+    expect(env.received.length).toBe(0)
+    expect(env.state.pendingRelevant).toBe(true)
   })
 
   test('[param] route patterns match concrete pathnames', async () => {

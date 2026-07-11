@@ -186,3 +186,20 @@ describe('watcher end-to-end (real fs events)', () => {
     }
   })
 })
+
+describe('watcher stop behavior (re-audit F3)', () => {
+  test('stop() force-closes connected clients so they reconnect to a recovered instance', async () => {
+    await startAndConnect()
+    let closed = false
+    socket!.onclose = () => {
+      closed = true
+    }
+    stopWatcher?.()
+    stopWatcher = null
+    await wait(400)
+
+    // A graceful stop left sockets open — tabs stayed bound to the dead
+    // watcher after a crash-recovery restart and never reconnected.
+    expect(closed).toBe(true)
+  })
+})
