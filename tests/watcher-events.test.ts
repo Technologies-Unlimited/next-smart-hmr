@@ -103,7 +103,7 @@ describe('watcher end-to-end (real fs events)', () => {
     expect(broadcasts.length).toBeGreaterThan(afterCreate)
   })
 
-  test.failing('renaming a route DIRECTORY must re-register its routes (audit 2026-07-11: ext-less event dropped)', async () => {
+  test('renaming a route DIRECTORY must re-register its routes (audit 2026-07-11: ext-less event dropped)', async () => {
     // Verified on this box: the rename fires ONE ext-less event for the OLD
     // dir name, which the extension filter drops; children never re-fire.
     // The new route never registers, the old one never unregisters — stale
@@ -118,7 +118,7 @@ describe('watcher end-to-end (real fs events)', () => {
     expect(sawNewRoute).toBe(true)
   })
 
-  test.failing('root config files (.env / next.config / tsconfig) must broadcast "*" — Next global-invalidates on them (audit 2026-07-11)', async () => {
+  test('root config files (.env / next.config / tsconfig) must broadcast "*" — Next global-invalidates on them (audit 2026-07-11)', async () => {
     // Next watches .env*/tsconfig/next.config itself and fires a GLOBAL
     // serverComponentChanges (invalidate + reloadAfterInvalidation). The
     // watcher's include globs (src/**, app/**) never see these files, so no
@@ -132,7 +132,7 @@ describe('watcher end-to-end (real fs events)', () => {
     expect(sawGlobal).toBe(true)
   })
 
-  test.failing('watcher must apply the same exclusions as the scanner (root-level test file parity, audit 2026-07-11)', async () => {
+  test('watcher must apply the same exclusions as the scanner (root-level test file parity, audit 2026-07-11)', async () => {
     // The scanner excludes against the ROOT-relative path; the watcher tests
     // the WATCH-DIR-relative filename. 'src/foo.test.ts' is excluded from
     // the graph at build, but the watcher sees 'foo.test.ts' (no slash → the
@@ -146,7 +146,7 @@ describe('watcher end-to-end (real fs events)', () => {
     expect(broadcasts.length).toBe(0)
   })
 
-  test.failing('/recent must not leak ABSOLUTE filesystem paths in untraced (audit 2026-07-11)', async () => {
+  test('/recent must not leak ABSOLUTE filesystem paths in untraced (audit 2026-07-11)', async () => {
     // changedFiles and skipped are stripped to root-relative, but untraced
     // is pushed unstripped (absolute, drive letter + username). Combined
     // with the unauthenticated endpoint this is an info leak.

@@ -9,32 +9,43 @@
  * This script MUST execute before Next.js creates its HMR WebSocket.
  * It's injected via dangerouslySetInnerHTML in a <script> tag.
  *
- * Design notes (multi-agent stability fixes, 2026-07-11):
- *  - Matching unions a ROLLING WINDOW of recent watcher broadcasts instead of
- *    only the latest one. The watcher socket and Next's HMR socket are
- *    unsynchronized: Next's push for edit A can arrive after the watcher's
- *    broadcast for edit B replaced the route set (compiles take 0.1-30s,
- *    broadcasts ~200ms), so last-broadcast-wins mis-filtered under
- *    concurrent agent edits.
- *  - Route patterns are [param]-aware: '/items/[id]' matches '/items/abc'.
- *    Exact-string matching over-suppressed every dynamic route.
- *  - addedPage/removedPage are gated by the route they name (Next refreshes
- *    every tab for them otherwise — its own source carries a TODO for this).
- *  - Hidden tabs suppress everything but track pendingRelevant: the
- *    visibility catch-up refreshes ONLY tabs that actually missed a relevant
- *    update, not every tab with a nonzero suppressed count.
+ * Design notes (v1.2.0 multi-agent fixes + v1.3.0 audit fixes):
+ *  - Matching unions a ROLLING WINDOW of recent watcher broadcasts (the
+ *    watcher socket and Next's HMR socket are unsynchronized). The window
+ *    prunes by age but ALWAYS retains the newest few broadcasts, so a slow
+ *    compile's broadcast cannot expire before its push arrives (audit X5).
+ *  - An unmatched serverComponentChanges on a VISIBLE tab is HELD briefly
+ *    instead of suppressed instantly: Turbopack's push can beat the
+ *    watcher's broadcast for fast recompiles; a fresher broadcast arriving
+ *    within the hold window releases the message (audit X2).
+ *  - Route patterns are [param]-aware, and [[...optional]]/[...catchall]
+ *    segments match their ZERO-segment base (audit D6); trailing slashes
+ *    are tolerated (audit D11).
+ *  - Suppressed serverComponentChanges record their `hash` so the catch-up
+ *    can advance Next's __next_hmr_refresh_hash__ cookie before refreshing —
+ *    without this, `use cache` dev content stays keyed to the old hash
+ *    (audit X3).
+ *  - Watcher broadcasts carry a sequence number; a gap means we missed
+ *    knowledge, so the window is cleared and filtering degrades to
+ *    pass-through until fresh knowledge arrives (audit X1).
+ *  - The watcher reconnect never gives up (capped backoff) — a >2min watcher
+ *    outage used to silently disable filtering forever (audit X6).
+ *  - Hidden tabs suppress everything but track pendingRelevant so the
+ *    visibility catch-up refreshes ONLY tabs that actually missed a
+ *    relevant update.
  */
 export function getBootstrapScript(options: {
   port?: number
   debug?: boolean
   unionWindowMs?: number
+  holdMs?: number
 }): string {
   const port = options.port ?? 3002
   const debug = options.debug ?? false
   const unionWindowMs = options.unionWindowMs ?? 45000
+  const holdMs = options.holdMs ?? 300
 
   // The entire interceptor is a self-contained IIFE — no external dependencies.
-  // We use string concatenation to avoid template literal issues in the inline script.
   return `(function(){
   "use strict";
 
@@ -42,6 +53,9 @@ export function getBootstrapScript(options: {
   if (window.__SMART_HMR_STATE__) return;
 
   var UNION_WINDOW_MS = ${unionWindowMs};
+  var HOLD_MS = ${holdMs};
+  var MIN_RECENT_KEPT = 3;
+  var HMR_HASH_COOKIE = "__next_hmr_refresh_hash__";
 
   var state = {
     enabled: false,
@@ -50,6 +64,8 @@ export function getBootstrapScript(options: {
     recent: [],
     suppressedCount: 0,
     pendingRelevant: false,
+    lastSuppressedHash: null,
+    lastSeq: null,
     debug: ${debug ? 'true' : 'false'}
   };
   window.__SMART_HMR_STATE__ = state;
@@ -67,30 +83,41 @@ export function getBootstrapScript(options: {
     return s.replace(/[.*+?^\${}()|\\[\\]\\\\]/g, "\\\\$&");
   }
 
-  // Converts a route pattern (may contain [param] / [...catchall] segments)
-  // into a matcher against a concrete pathname.
-  function patternMatches(pattern, pathname) {
+  function normalizePathname(p) {
+    if (typeof p !== "string" || p.length <= 1) return p;
+    return p.charAt(p.length - 1) === "/" ? p.slice(0, -1) : p;
+  }
+
+  // Converts a route pattern (may contain [param] / [...catchall] /
+  // [[...optional]] segments) into a matcher against a concrete pathname.
+  function patternMatches(pattern, rawPathname) {
+    var pathname = normalizePathname(rawPathname);
     if (pattern === "*") return true;
-    if (pattern === pathname) return true;
+    var normalizedPattern = normalizePathname(pattern);
+    if (normalizedPattern === pathname) return true;
     if (pattern.indexOf("/**") === pattern.length - 3) {
       var prefix = pattern.slice(0, -3);
       return pathname === prefix || pathname.indexOf(prefix + "/") === 0;
     }
     if (pattern.indexOf("[") === -1) return false;
-    var segments = pattern.split("/");
-    var regexParts = [];
+
+    var segments = normalizedPattern.split("/");
+    var regexStr = "^";
     for (var i = 0; i < segments.length; i++) {
       var seg = segments[i];
+      if (seg === "") continue;
       if (/^\\[\\[?\\.\\.\\..*\\]\\]?$/.test(seg)) {
-        // [...catchall] / [[...optional]] — matches one or more segments
-        regexParts.push(".*");
+        // [...catchall] / [[...optional]] — one-or-more segments, and the
+        // optional/zero-segment base URL must also match (no forced slash)
+        regexStr += "(?:/.+)?";
       } else if (seg.charAt(0) === "[" && seg.charAt(seg.length - 1) === "]") {
-        regexParts.push("[^/]+");
+        regexStr += "/[^/]+";
       } else {
-        regexParts.push(escapeRegex(seg));
+        regexStr += "/" + escapeRegex(seg);
       }
     }
-    var regex = new RegExp("^" + regexParts.join("/") + "/?$");
+    if (regexStr === "^") regexStr = "^/";
+    var regex = new RegExp(regexStr + "/?$");
     return regex.test(pathname);
   }
 
@@ -103,14 +130,19 @@ export function getBootstrapScript(options: {
 
   function pruneRecent() {
     var cutoff = Date.now() - UNION_WINDOW_MS;
-    while (state.recent.length > 0 && state.recent[0].ts < cutoff) {
+    // Prune by age, but always keep the newest few — a broadcast for a slow
+    // compile must survive until its push arrives (cold compiles can exceed
+    // the wall-clock window)
+    while (
+      state.recent.length > MIN_RECENT_KEPT &&
+      state.recent[0].ts < cutoff
+    ) {
       state.recent.shift();
     }
   }
 
   // Returns "match" | "nomatch" | "unknown" for the current tab against the
-  // union of recent broadcasts. "unknown" (no fresh knowledge) must be
-  // treated conservatively by callers.
+  // union of recent broadcasts.
   function relevance() {
     if (!state.pathname) return "unknown";
     if (!state.enabled) return "unknown";
@@ -122,6 +154,58 @@ export function getBootstrapScript(options: {
       }
     }
     return "nomatch";
+  }
+
+  // ─── Held messages (visible-tab race absorber) ───
+
+  var heldMessages = [];
+
+  function releaseHeld() {
+    // A fresh broadcast arrived — re-evaluate every held message
+    for (var i = heldMessages.length - 1; i >= 0; i--) {
+      var held = heldMessages[i];
+      var rel = relevance();
+      if (rel === "match" || rel === "unknown") {
+        clearTimeout(held.timer);
+        heldMessages.splice(i, 1);
+        log("Releasing held message after fresh broadcast (" + rel + ")");
+        held.deliver();
+      }
+    }
+  }
+
+  function holdMessage(msg, deliver) {
+    var held = {
+      deliver: deliver,
+      timer: null
+    };
+    held.timer = setTimeout(function() {
+      var index = heldMessages.indexOf(held);
+      if (index !== -1) heldMessages.splice(index, 1);
+      var rel = relevance();
+      if (rel === "match" || rel === "unknown") {
+        log("Releasing held message on timeout (" + rel + ")");
+        deliver();
+      } else {
+        suppress("held message expired without a matching broadcast", false, msg);
+      }
+    }, HOLD_MS);
+    heldMessages.push(held);
+  }
+
+  // ─── Suppression bookkeeping ───
+
+  function suppress(reason, relevant, msg) {
+    state.suppressedCount++;
+    if (relevant) state.pendingRelevant = true;
+    if (msg && msg.type === "serverComponentChanges" && msg.hash) {
+      // Next's SCC handler advances the __next_hmr_refresh_hash__ cookie —
+      // record the newest suppressed hash so the catch-up can advance it
+      // before refreshing (otherwise dev 'use cache' keys stay stale)
+      state.lastSuppressedHash = String(msg.hash);
+    }
+    log("Suppressed (" + reason + "), total:", state.suppressedCount,
+        relevant ? "(relevant — will catch up on focus)" : "");
   }
 
   // ─── WebSocket Wrapper ───
@@ -141,17 +225,14 @@ export function getBootstrapScript(options: {
 
     log("Intercepted HMR WebSocket:", urlStr);
 
-    // Wrap the message handler to filter route-scoped messages
     var originalAddEventListener = ws.addEventListener.bind(ws);
-    var messageListeners = [];
 
     ws.addEventListener = function(type, listener, options) {
       if (type === "message") {
-        messageListeners.push(listener);
         originalAddEventListener(type, function(event) {
-          if (shouldPassMessage(event)) {
+          routeMessage(event, function() {
             listener.call(ws, event);
-          }
+          });
         }, options);
       } else {
         originalAddEventListener(type, listener, options);
@@ -172,9 +253,9 @@ export function getBootstrapScript(options: {
     // Intercept messages via the native onmessage
     originalAddEventListener("message", function(event) {
       if (ws._smartHmrOnMessage) {
-        if (shouldPassMessage(event)) {
+        routeMessage(event, function() {
           ws._smartHmrOnMessage.call(ws, event);
-        }
+        });
       }
     });
 
@@ -190,22 +271,23 @@ export function getBootstrapScript(options: {
 
   window.WebSocket = SmartHMRWebSocket;
 
-  // ─── Message Filter ───
+  // ─── Message routing ───
+  // deliver() invokes the wrapped Next listener. Deciding is synchronous for
+  // everything except a visible-tab unmatched serverComponentChanges, which
+  // is HELD briefly awaiting a fresher broadcast (watcher/push race).
 
-  function suppress(reason, relevant) {
-    state.suppressedCount++;
-    if (relevant) state.pendingRelevant = true;
-    log("Suppressed (" + reason + "), total:", state.suppressedCount,
-        relevant ? "(relevant — will catch up on focus)" : "");
-    return false;
-  }
-
-  function shouldPassMessage(event) {
+  function routeMessage(event, deliver) {
     // Always pass binary messages
-    if (typeof event.data !== "string") return true;
+    if (typeof event.data !== "string") return deliver();
+
+    var msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch (e) {
+      return deliver();
+    }
 
     try {
-      var msg = JSON.parse(event.data);
       var hidden = document.visibilityState !== "visible";
 
       if (msg.type === "serverComponentChanges") {
@@ -214,41 +296,40 @@ export function getBootstrapScript(options: {
         if (hidden) {
           // Hidden tabs never react immediately; the visibility catch-up
           // refreshes them on focus IF a relevant update was missed.
-          return suppress("hidden tab", rel !== "nomatch");
+          return suppress("hidden tab", rel !== "nomatch", msg);
         }
 
         if (rel === "nomatch") {
-          return suppress("no affected route matches " + state.pathname, false);
+          // The push may have beaten the watcher's broadcast — hold briefly
+          return holdMessage(msg, deliver);
         }
 
         // "match" or "unknown" (graceful degradation) — pass through
         log("Allowing refresh for", state.pathname, "(" + rel + ")");
-        return true;
+        return deliver();
       }
 
       if (msg.type === "addedPage" || msg.type === "removedPage") {
         // Next refreshes EVERY tab for these; gate by the route they name.
-        // (Next's own source: "TODO-APP: potentially only refresh if the
-        // currently viewed page was added/removed.")
         var page = msg.data && msg.data[0];
-        if (typeof page !== "string" || !state.pathname) return true;
+        if (typeof page !== "string" || !state.pathname) return deliver();
         var pageMatches = patternMatches(page, state.pathname);
         if (hidden) {
-          return suppress("hidden tab (" + msg.type + ")", pageMatches);
+          return suppress("hidden tab (" + msg.type + ")", pageMatches, msg);
         }
         if (!pageMatches) {
-          return suppress(msg.type + " " + page + " does not affect " + state.pathname, false);
+          return suppress(msg.type + " " + page + " does not affect " + state.pathname, false, msg);
         }
-        return true;
+        return deliver();
       }
 
       // Everything else passes untouched: reloadPage needs its ack
       // round-trip, turbopack-message is already per-tab scoped by
       // subscription, sync/built handle reconnects, overlays etc.
-      return true;
+      return deliver();
     } catch (e) {
-      // Parse error — pass through
-      return true;
+      // Never let interceptor errors eat a message — fail open
+      return deliver();
     }
   }
 
@@ -256,7 +337,6 @@ export function getBootstrapScript(options: {
 
   var watcherWs = null;
   var reconnectAttempts = 0;
-  var maxReconnectAttempts = 20;
 
   function connectToWatcher() {
     try {
@@ -272,10 +352,24 @@ export function getBootstrapScript(options: {
         try {
           var msg = JSON.parse(event.data);
           if (msg.type === "smart-hmr:routes") {
+            // Sequence-gap detection: a missed broadcast means missing
+            // knowledge — degrade to pass-through instead of suppressing
+            // against a window we know is incomplete
+            if (
+              typeof msg.seq === "number" &&
+              state.lastSeq !== null &&
+              msg.seq > state.lastSeq + 1
+            ) {
+              log("Broadcast sequence gap (" + state.lastSeq + " -> " + msg.seq + ") — clearing window");
+              state.recent = [];
+            }
+            if (typeof msg.seq === "number") state.lastSeq = msg.seq;
+
             state.affectedRoutes = msg.affectedRoutes;
             state.recent.push({ routes: msg.affectedRoutes, ts: Date.now() });
             pruneRecent();
             log("Routes update:", msg.affectedRoutes, "files:", msg.changedFiles);
+            releaseHeld();
           } else if (msg.type === "smart-hmr:connected") {
             log("Watcher info:", msg.fileCount, "files,", msg.routeCount, "routes");
           }
@@ -286,16 +380,16 @@ export function getBootstrapScript(options: {
 
       watcherWs.onclose = function() {
         state.enabled = false;
-        // Keep state.recent — entries expire naturally via the union window;
-        // relevance() already treats the disabled state as "unknown".
+        // Keep state.recent — entries expire naturally; relevance() already
+        // treats the disabled state as "unknown".
         log("Disconnected from watcher");
 
-        // Reconnect with backoff
-        if (reconnectAttempts < maxReconnectAttempts) {
-          reconnectAttempts++;
-          var delay = Math.min(1000 * Math.pow(1.5, reconnectAttempts - 1), 10000);
-          setTimeout(connectToWatcher, delay);
-        }
+        // Reconnect forever with capped backoff — giving up permanently
+        // (the old 20-attempt cap) silently disabled filtering for the
+        // rest of the tab's life
+        reconnectAttempts++;
+        var delay = Math.min(1000 * Math.pow(1.5, Math.min(reconnectAttempts - 1, 6)), 10000);
+        setTimeout(connectToWatcher, delay);
       };
 
       watcherWs.onerror = function() {
@@ -305,6 +399,7 @@ export function getBootstrapScript(options: {
       // WebSocket construction failed — watcher probably not running
       log("Could not connect to watcher:", e.message);
       state.enabled = false;
+      setTimeout(connectToWatcher, 5000);
     }
   }
 

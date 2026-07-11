@@ -97,7 +97,7 @@ describe('visibility catch-up refresh', () => {
     cleanup()
   })
 
-  test.failing('catches up at ATTACH time when pendingRelevant is already true and the tab is visible (hydrate-after-focus)', async () => {
+  test('catches up at ATTACH time when pendingRelevant is already true and the tab is visible (hydrate-after-focus)', async () => {
     // Confirmed gap (audit 2026-07-11): a hidden, rAF-throttled tab never
     // hydrates; the interceptor (inline script) suppresses a relevant update
     // and sets pendingRelevant=true. The user focuses the tab; hydration
@@ -145,7 +145,7 @@ describe('visibility catch-up refresh', () => {
     cleanup()
   })
 
-  test.failing('a cancelled catch-up must RESTORE pendingRelevant so the next focus still catches up (audit 2026-07-11)', async () => {
+  test('a cancelled catch-up must RESTORE pendingRelevant so the next focus still catches up (audit 2026-07-11)', async () => {
     // Confirmed defect: the flag is consumed at visibilitychange time, but
     // the refresh is deferred 300ms; re-hiding within that window cancels
     // the refresh WITHOUT restoring the flag. The relevant update is now

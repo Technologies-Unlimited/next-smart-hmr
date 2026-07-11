@@ -73,7 +73,7 @@ describe('same-batch file creation — dependency-first order (works today; regr
 })
 
 describe('same-batch file creation — importer-first order (confirmed defect: silent stale)', () => {
-  test.failing('edge must be built even when the importer precedes its new dependency in the batch', async () => {
+  test('edge must be built even when the importer precedes its new dependency in the batch', async () => {
     const mapper = await buildMapper()
     const page = writeProjectFile(
       'src/app/beta/page.tsx',
@@ -91,7 +91,7 @@ describe('same-batch file creation — importer-first order (confirmed defect: s
     expect(result.routes).toEqual(['/beta'])
   })
 
-  test.failing('rename delivered as delete+create in one batch must preserve importer edges', async () => {
+  test('rename delivered as delete+create in one batch must preserve importer edges', async () => {
     const mapper = await buildMapper()
     // Existing dependency with an importer
     const util = writeProjectFile('src/lib/util-old.ts', `export const u = 1\n`)

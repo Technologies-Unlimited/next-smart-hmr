@@ -28,6 +28,7 @@ export function SmartHMR({
   port = 3002,
   debug = false,
   unionWindowMs,
+  holdMs,
 }: SmartHMRProps) {
   if (process.env.NODE_ENV !== 'development') return null
 
@@ -37,7 +38,7 @@ export function SmartHMR({
       <script
         suppressHydrationWarning
         dangerouslySetInnerHTML={{
-          __html: getBootstrapScript({ port, debug, unionWindowMs }),
+          __html: getBootstrapScript({ port, debug, unionWindowMs, holdMs }),
         }}
       />
       {/* Client component for route tracking + visibility refresh */}
@@ -53,6 +54,7 @@ export function SmartHMRScript({
   port = 3002,
   debug = false,
   unionWindowMs,
+  holdMs,
 }: SmartHMRProps) {
   if (process.env.NODE_ENV !== 'development') return null
 
@@ -60,7 +62,7 @@ export function SmartHMRScript({
     <script
       suppressHydrationWarning
       dangerouslySetInnerHTML={{
-        __html: getBootstrapScript({ port, debug, unionWindowMs }),
+        __html: getBootstrapScript({ port, debug, unionWindowMs, holdMs }),
       }}
     />
   )

@@ -130,7 +130,7 @@ describe('resolver/scanner — audit 2026-07-11 pins', () => {
     knownFiles: new Set(['c:/proj/src/components/Button.tsx', 'c:/proj/src/app/page.tsx']),
   }
 
-  test.failing('Windows: import specifier casing differing from on-disk casing must still resolve (case-insensitive FS)', () => {
+  test.skipIf(process.platform !== 'win32')('Windows: import specifier casing differing from on-disk casing must still resolve (case-insensitive FS)', () => {
     // Windows resolves './button' to Button.tsx at runtime; the graph's
     // case-sensitive knownFiles lookup silently drops the edge instead —
     // Button.tsx edits then map to [] and its routes go stale.

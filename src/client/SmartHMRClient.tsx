@@ -31,6 +31,15 @@ export function SmartHMRClient({ port, debug }: SmartHMRProps) {
   // Set up visibility-based catch-up refresh
   useEffect(() => {
     const cleanup = setupVisibilityRefresh(() => {
+      // A suppressed serverComponentChanges also suppressed Next's
+      // __next_hmr_refresh_hash__ cookie advance — the dev cache key for
+      // `use cache` content. Apply the newest suppressed hash before
+      // refreshing, or the refresh can serve stale cached content (audit X3).
+      const state = (window as any).__SMART_HMR_STATE__
+      if (state?.lastSuppressedHash) {
+        document.cookie = `__next_hmr_refresh_hash__=${state.lastSuppressedHash};path=/`
+        state.lastSuppressedHash = null
+      }
       router.refresh()
     })
 

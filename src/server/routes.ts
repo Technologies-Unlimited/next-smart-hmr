@@ -37,8 +37,11 @@ const ROUTE_ASSOCIATED_FILES = new Set([
   'template.ts',
 ])
 
-// Route group pattern: (group-name)
-const ROUTE_GROUP_RE = /\([^)]+\)\//g
+// Route group pattern: (group-name)/ anywhere, or (group-name) as the
+// TERMINAL segment (app/(marketing)/page.tsx is served at '/' — the old
+// trailing-slash-only regex left '/(marketing)' in the routeId, which can
+// never match a real pathname; audit 2026-07-11 D7).
+const ROUTE_GROUP_RE = /\([^)]+\)(\/|$)/g
 
 /**
  * Converts a filesystem path relative to the app directory into a route ID.

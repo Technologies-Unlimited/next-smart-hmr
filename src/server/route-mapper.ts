@@ -295,6 +295,15 @@ export class RouteMapper {
   getStats(): GraphStats {
     return this.graph.getStats()
   }
+
+  /** Known file paths → last-seen mtimeMs, for the reconciliation sweep. */
+  listKnownFiles(): Map<string, number> {
+    const known = new Map<string, number>()
+    for (const [path, scanned] of this.scannedFiles) {
+      known.set(path, scanned.mtimeMs)
+    }
+    return known
+  }
 }
 
 function addReasonTo(

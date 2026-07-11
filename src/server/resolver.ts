@@ -104,6 +104,30 @@ export interface ResolverConfig {
   knownFiles: Set<string>
 }
 
+// Case-insensitive fallback index, cached per knownFiles Set (the Set is
+// replaced wholesale on every change, so the WeakMap self-invalidates).
+// Windows filesystems are case-insensitive: `import './button'` resolves to
+// Button.tsx at runtime, but a case-sensitive Set lookup silently dropped
+// the edge → stale routes (audit D14).
+const lowerIndexCache = new WeakMap<Set<string>, Map<string, string>>()
+
+function lookupKnownFile(
+  candidate: string,
+  config: ResolverConfig
+): string | null {
+  if (config.knownFiles.has(candidate)) return candidate
+  if (process.platform !== 'win32') return null
+  let index = lowerIndexCache.get(config.knownFiles)
+  if (!index) {
+    index = new Map()
+    for (const knownFile of config.knownFiles) {
+      index.set(knownFile.toLowerCase(), knownFile)
+    }
+    lowerIndexCache.set(config.knownFiles, index)
+  }
+  return index.get(candidate.toLowerCase()) ?? null
+}
+
 /**
  * Reads tsconfig.json and extracts path alias mappings.
  * Converts { "@/*": ["./src/*"] } into { "@/": "/abs/path/src/" }
@@ -182,20 +206,22 @@ export function resolveImport(
   basePath = normalizePath(basePath)
 
   // 3. Try exact match (if it already has an extension)
-  if (config.knownFiles.has(basePath)) return basePath
+  const exact = lookupKnownFile(basePath, config)
+  if (exact) return exact
 
   // 4. Try appending extensions
   for (const ext of EXTENSIONS) {
-    const candidate = basePath + ext
-    if (config.knownFiles.has(candidate)) return candidate
+    const candidate = lookupKnownFile(basePath + ext, config)
+    if (candidate) return candidate
   }
 
   // 5. Try as directory with index file
   for (const indexFile of INDEX_FILES) {
-    const candidate = basePath.endsWith('/')
-      ? basePath + indexFile
-      : basePath + '/' + indexFile
-    if (config.knownFiles.has(candidate)) return candidate
+    const candidate = lookupKnownFile(
+      basePath.endsWith('/') ? basePath + indexFile : basePath + '/' + indexFile,
+      config
+    )
+    if (candidate) return candidate
   }
 
   // 6. Try stripping a trailing extension and re-resolving
@@ -204,8 +230,8 @@ export function resolveImport(
   if (extMatch) {
     const withoutExt = basePath.slice(0, -extMatch[0].length)
     for (const ext of EXTENSIONS) {
-      const candidate = withoutExt + ext
-      if (config.knownFiles.has(candidate)) return candidate
+      const candidate = lookupKnownFile(withoutExt + ext, config)
+      if (candidate) return candidate
     }
   }
 

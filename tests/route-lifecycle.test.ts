@@ -33,6 +33,10 @@ async function buildMapper(): Promise<RouteMapper> {
 beforeEach(() => {
   projectDir = normalizePath(mkdtempSync(join(tmpdir(), 'smart-hmr-lifecycle-')))
   writeProjectFile('src/app/layout.tsx', `export default function L({children}) { return children }\n`)
+  // Filler pages so a single affected page stays under the 75% '*'-collapse
+  writeProjectFile('src/app/fill-one/page.tsx', `export default function F1() { return null }\n`)
+  writeProjectFile('src/app/fill-two/page.tsx', `export default function F2() { return null }\n`)
+  writeProjectFile('src/app/fill-three/page.tsx', `export default function F3() { return null }\n`)
   writeFileSync(join(projectDir, 'tsconfig.json'), JSON.stringify({
     compilerOptions: { paths: { '@/*': ['./src/*'] } },
   }))
@@ -43,7 +47,7 @@ afterEach(() => {
 })
 
 describe('delete-then-recreate of a dependency (confirmed defect: silent stale)', () => {
-  test.failing('recreating a deleted dependency must reconnect its importers\' edges', async () => {
+  test('recreating a deleted dependency must reconnect its importers\' edges', async () => {
     // page imports util (edge exists at build). Agent deletes util, then
     // recreates it later (codegen regeneration, git checkout of a file).
     // addFile only resolves the NEW file's own imports — nothing re-scans
@@ -69,7 +73,7 @@ describe('delete-then-recreate of a dependency (confirmed defect: silent stale)'
 })
 
 describe('layout created after build (confirmed defect: silent stale)', () => {
-  test.failing('a new layout.tsx must map to its descendant routes', async () => {
+  test('a new layout.tsx must map to its descendant routes', async () => {
     // Adding a layout to wrap an existing section is a routine agent
     // operation. Layouts are wired by convention (no import edge), and
     // deriveRouteEntry only handles page/route entries — the new layout
@@ -99,7 +103,7 @@ describe('pathToRouteId — route group edge cases (confirmed defect: unmatchabl
     expect(pathToRouteId('dashboard/(admin)/users/page.tsx')).toBe('/dashboard/users')
   })
 
-  test.failing('a route group as the TERMINAL directory must strip to its parent path', () => {
+  test('a route group as the TERMINAL directory must strip to its parent path', () => {
     // app/(marketing)/page.tsx is served at '/' by Next, but the group regex
     // requires a trailing slash so the terminal group survives into the
     // routeId. '/(marketing)' can never match a real pathname → any tab on

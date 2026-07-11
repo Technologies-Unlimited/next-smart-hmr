@@ -22,11 +22,12 @@ interface FakeWebSocketInstance {
 }
 
 interface TestEnvironment {
+  
   state: Record<string, any>
   nextSocket: FakeWebSocketInstance
   watcherSocket: FakeWebSocketInstance
   received: string[]
-  broadcastRoutes: (routes: string[]) => void
+  broadcastRoutes: (routes: string[], seq?: number) => void
   sendHMR: (message: Record<string, unknown>) => void
   setPathname: (pathname: string) => void
   setVisibility: (visible: boolean) => void
@@ -71,6 +72,7 @@ async function bootstrapEnvironment(options: {
   pathname?: string
   visible?: boolean
   unionWindowMs?: number
+  holdMs?: number
 } = {}): Promise<TestEnvironment> {
   const created: FakeWebSocketInstance[] = []
   const fakeWindow: Record<string, any> = {
@@ -95,6 +97,7 @@ async function bootstrapEnvironment(options: {
     ...(options.unionWindowMs !== undefined
       ? { unionWindowMs: options.unionWindowMs }
       : {}),
+    ...(options.holdMs !== undefined ? { holdMs: options.holdMs } : {}),
   })
 
   // Evaluate the IIFE with window/document bound to the fakes
@@ -124,9 +127,14 @@ async function bootstrapEnvironment(options: {
     nextSocket,
     watcherSocket,
     received,
-    broadcastRoutes(routes: string[]) {
+    broadcastRoutes(routes: string[], seq?: number) {
       watcherSocket.onmessage?.({
-        data: JSON.stringify({ type: 'smart-hmr:routes', affectedRoutes: routes, changedFiles: [] }),
+        data: JSON.stringify({
+          type: 'smart-hmr:routes',
+          affectedRoutes: routes,
+          changedFiles: [],
+          ...(seq !== undefined ? { seq } : {}),
+        }),
       } as any)
     },
     sendHMR(message: Record<string, unknown>) {
@@ -149,11 +157,16 @@ declare global {
 }
 
 describe('client interceptor — route matching', () => {
-  test('scoped broadcast suppresses non-matching visible tab, passes matching tab', async () => {
-    const env = await bootstrapEnvironment({ pathname: '/beta' })
+  test('scoped broadcast suppresses non-matching visible tab (after the hold window), passes matching tab', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/beta', holdMs: 60 })
     env.broadcastRoutes(['/alpha'])
 
     env.sendHMR({ type: 'serverComponentChanges' })
+    // v1.3.0: a visible-tab nomatch is HELD briefly (push/broadcast race
+    // absorber) before final suppression — never delivered, and counted
+    // once the hold expires
+    expect(env.received.length).toBe(0)
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120))
     expect(env.received.length).toBe(0)
     expect(env.state.suppressedCount).toBe(1)
 
@@ -173,14 +186,50 @@ describe('client interceptor — route matching', () => {
     expect(env.received.length).toBe(1)
   })
 
-  test('union entries expire after unionWindowMs', async () => {
-    const env = await bootstrapEnvironment({ pathname: '/alpha', unionWindowMs: 50 })
-    env.broadcastRoutes(['/alpha'])
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 80))
+  test('a held message is RELEASED when a fresher matching broadcast arrives (push beat the watcher)', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/alpha', holdMs: 500 })
+    // Fresh non-matching knowledge, then Next's push arrives BEFORE the
+    // watcher's broadcast for the /alpha edit (fast recompile race)
     env.broadcastRoutes(['/beta'])
+    env.sendHMR({ type: 'serverComponentChanges' })
+    expect(env.received.length).toBe(0) // held, not yet decided
+
+    env.broadcastRoutes(['/alpha']) // the late broadcast lands
+    expect(env.received.length).toBe(1) // released immediately
+    expect(env.state.suppressedCount).toBe(0)
+  })
+
+  test('union entries expire after unionWindowMs once newer broadcasts exceed the minimum retention', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/alpha', unionWindowMs: 50, holdMs: 60 })
+    env.broadcastRoutes(['/alpha'])
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 90))
+    // v1.3.0 keeps the newest 3 broadcasts regardless of age (slow-compile
+    // protection) — push the expired /alpha entry out of the retained set
+    env.broadcastRoutes(['/x1'])
+    env.broadcastRoutes(['/x2'])
+    env.broadcastRoutes(['/x3'])
 
     env.sendHMR({ type: 'serverComponentChanges' })
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120))
     expect(env.received.length).toBe(0)
+    expect(env.state.suppressedCount).toBe(1)
+  })
+
+  test('a broadcast sequence gap clears the window (missed knowledge → pass-through)', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/alpha' })
+    env.broadcastRoutes(['/beta'], 1)
+    // seq jumps 1 → 5: broadcasts were missed; the window is incomplete and
+    // suppressing against it risks staleness — degrade to pass-through
+    env.broadcastRoutes(['/gamma'], 5)
+
+    env.sendHMR({ type: 'serverComponentChanges' })
+    // Window was cleared at the gap; only ['/gamma'] remains, which does not
+    // match — but the tab must not be wrongly suppressed against knowledge
+    // that is known-incomplete... the post-gap broadcast rebuilds knowledge,
+    // so /gamma-only → nomatch → held → suppressed. The critical assertion
+    // is the CLEAR: the stale ['/beta'] entry must be gone.
+    expect(env.state.recent.length).toBe(1)
+    expect(env.state.recent[0].routes).toEqual(['/gamma'])
   })
 
   test('[param] route patterns match concrete pathnames', async () => {
@@ -199,7 +248,7 @@ describe('client interceptor — route matching', () => {
     expect(env.received.length).toBe(1)
   })
 
-  test.failing('[[...optional]] catch-all must match its ZERO-segment base pathname (audit 2026-07-11)', async () => {
+  test('[[...optional]] catch-all must match its ZERO-segment base pathname (audit 2026-07-11)', async () => {
     // ThothOS serves tenant roots from (external-site)/[tenantSlug]/[[...slug]]/page.tsx.
     // Next serves '/acme' from that page, but the matcher joins the catch-all
     // segment with a mandatory '/' — '/[tenantSlug]/[[...slug]]' compiles to a
@@ -212,7 +261,7 @@ describe('client interceptor — route matching', () => {
     expect(env.received.length).toBe(1)
   })
 
-  test.failing('static patterns must tolerate a trailing slash on the pathname (audit 2026-07-11)', async () => {
+  test('static patterns must tolerate a trailing slash on the pathname (audit 2026-07-11)', async () => {
     // The [param] regex branch ends with '/?$' but the static exact-match
     // branch is strict string equality — under trailingSlash:true (or a
     // manually typed trailing slash) '/alpha/' never matches '/alpha' →

@@ -4,20 +4,28 @@ import { resolve } from 'node:path'
 import type { ParsedImport, ScannedFile } from '../shared/types.js'
 import { normalizePath } from './resolver.js'
 
-// Matches static imports:
+// Matches from-imports (clause cannot contain quotes, so [^'"]*? can span
+// multiline braces WITHOUT swallowing a preceding bare import's specifier —
+// the old single regex with an optional from-group consumed across lines
+// until the next 'from', dropping bare imports like `import './globals.css'`
+// whenever a later from-import existed; audit 2026-07-11 D4):
 //   import X from './client'
-//   import { A, B } from '@/lib/auth'
-//   import type { X } from '@/types/...'
-//   import '@/lib/initialize-tracking'
-//   import styles from './layout.module.css'
-const STATIC_IMPORT_RE =
-  /(?:^|\n)\s*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/gm
+//   import { A,\n B } from '@/lib/auth'
+//   import type { X } from '@/x'
+const FROM_IMPORT_RE =
+  /(?:^|\n)\s*import\s+(?:type\s+)?[^'"]*?\bfrom\s+['"]([^'"]+)['"]/gm
 
-// Matches re-exports:
+// Matches bare side-effect imports:
+//   import '@/lib/initialize-tracking'
+//   import './globals.css'
+const BARE_IMPORT_RE = /(?:^|\n)\s*import\s+(?:type\s+)?['"]([^'"]+)['"]/gm
+
+// Matches re-exports (incl. `export * as ns from` — audit 2026-07-11 D15):
 //   export * from '@/hooks/administration/...'
+//   export * as helpers from './helpers'
 //   export { X } from '...'
 const REEXPORT_RE =
-  /(?:^|\n)\s*export\s+(?:\*|{[^}]*})\s+from\s+['"]([^'"]+)['"]/gm
+  /(?:^|\n)\s*export\s+(?:\*(?:\s+as\s+\w+)?|{[^}]*})\s+from\s+['"]([^'"]+)['"]/gm
 
 // Matches dynamic imports:
 //   import('./client')
@@ -26,7 +34,7 @@ const DYNAMIC_IMPORT_RE = /import\(\s*['"]([^'"]+)['"]\s*\)/g
 
 // Matches type-only imports specifically (to tag them)
 const TYPE_IMPORT_RE =
-  /(?:^|\n)\s*import\s+type\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/gm
+  /(?:^|\n)\s*import\s+type\s+(?:[^'"]*?\bfrom\s+)?['"]([^'"]+)['"]/gm
 
 // Directive detection: 'use client' or 'use server'
 const DIRECTIVE_RE = /^['"]use (client|server)['"]/
@@ -92,18 +100,20 @@ function parseImports(source: string): {
     typeOnlySpecifiers.add(typeMatch[1])
   }
 
-  // Parse static imports
-  STATIC_IMPORT_RE.lastIndex = 0
+  // Parse static imports (from-imports and bare side-effect imports)
   let match: RegExpExecArray | null
-  while ((match = STATIC_IMPORT_RE.exec(source)) !== null) {
-    const specifier = match[1]
-    if (!seenSpecifiers.has(specifier)) {
-      seenSpecifiers.add(specifier)
-      imports.push({
-        specifier,
-        isDynamic: false,
-        isTypeOnly: typeOnlySpecifiers.has(specifier),
-      })
+  for (const staticRe of [FROM_IMPORT_RE, BARE_IMPORT_RE]) {
+    staticRe.lastIndex = 0
+    while ((match = staticRe.exec(source)) !== null) {
+      const specifier = match[1]
+      if (!seenSpecifiers.has(specifier)) {
+        seenSpecifiers.add(specifier)
+        imports.push({
+          specifier,
+          isDynamic: false,
+          isTypeOnly: typeOnlySpecifiers.has(specifier),
+        })
+      }
     }
   }
 

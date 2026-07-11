@@ -16,8 +16,11 @@ export class DependencyGraph {
   // Reverse edges: file → set of files that import it
   private reverse = new Map<string, Set<string>>()
 
-  // Cached: file → set of affected route IDs
-  private fileToRoutesCache = new Map<string, Set<string>>()
+  // Importer → local specifiers that failed to resolve. When a file APPEARS
+  // (created, or recreated after deletion), these are retried so the edge
+  // reconnects — without this, same-batch importer-first creation and
+  // delete-then-recreate both dropped edges permanently (audit D1/D2).
+  private unresolved = new Map<string, Set<string>>()
 
   // Route manifest
   private routes = new Map<string, RouteEntry>()
@@ -52,7 +55,7 @@ export class DependencyGraph {
 
     this.forward.clear()
     this.reverse.clear()
-    this.fileToRoutesCache.clear()
+    this.unresolved.clear()
     this.routes = routes
     this.entryFileToRouteId.clear()
     this.layoutToDescendantRoutes.clear()
@@ -99,6 +102,8 @@ export class DependencyGraph {
             this.reverse.set(resolved, reverseSet)
           }
           reverseSet.add(filePath)
+        } else {
+          this.recordUnresolved(filePath, imp.specifier)
         }
       }
 
@@ -106,6 +111,48 @@ export class DependencyGraph {
     }
 
     this.buildTimeMs = performance.now() - startTime
+  }
+
+  private recordUnresolved(importerPath: string, specifier: string): void {
+    let specs = this.unresolved.get(importerPath)
+    if (!specs) {
+      specs = new Set()
+      this.unresolved.set(importerPath, specs)
+    }
+    specs.add(specifier)
+  }
+
+  /**
+   * Retries every recorded unresolved specifier — called when a file APPEARS
+   * so importers that referenced it before it existed (same-batch ordering)
+   * or between a delete and a recreate get their edges reconnected.
+   */
+  retryUnresolved(): void {
+    for (const [importerPath, specs] of this.unresolved) {
+      for (const specifier of [...specs]) {
+        const resolved = resolveImport(specifier, importerPath, this.resolverConfig)
+        if (!resolved) continue
+        specs.delete(specifier)
+        let forwardSet = this.forward.get(importerPath)
+        if (!forwardSet) {
+          forwardSet = new Set()
+          this.forward.set(importerPath, forwardSet)
+        }
+        forwardSet.add(resolved)
+        let reverseSet = this.reverse.get(resolved)
+        if (!reverseSet) {
+          reverseSet = new Set()
+          this.reverse.set(resolved, reverseSet)
+        }
+        reverseSet.add(importerPath)
+      }
+      if (specs.size === 0) this.unresolved.delete(importerPath)
+    }
+  }
+
+  /** The files currently importing the given file (empty set if none). */
+  getImporters(filePath: string): Set<string> {
+    return new Set(this.reverse.get(normalizePath(filePath)) ?? [])
   }
 
   /**
@@ -232,7 +279,9 @@ export class DependencyGraph {
     // Get old forward edges
     const oldForward = this.forward.get(normalizedPath) ?? new Set<string>()
 
-    // Compute new forward edges
+    // Compute new forward edges; re-record resolution failures so a later
+    // appearance of the target reconnects the edge (retryUnresolved)
+    this.unresolved.delete(normalizedPath)
     const newForward = new Set<string>()
     for (const imp of newScannedFile.imports) {
       const resolved = resolveImport(
@@ -241,6 +290,7 @@ export class DependencyGraph {
         this.resolverConfig
       )
       if (resolved) newForward.add(resolved)
+      else this.recordUnresolved(normalizedPath, imp.specifier)
     }
 
     // Remove old reverse edges that are no longer valid
@@ -264,18 +314,42 @@ export class DependencyGraph {
 
     // Update forward edges
     this.forward.set(normalizedPath, newForward)
-
-    // Invalidate cache for this file and all files reachable via reverse graph
-    this.invalidateCache(normalizedPath)
   }
 
   /**
-   * Adds a new file to the graph.
+   * Adds a new file to the graph, then retries previously-unresolved
+   * specifiers across the whole graph — importers that referenced this file
+   * before it existed reconnect their edges here (audit D1/D2).
    */
   addFile(filePath: string, scannedFile: ScannedFile): void {
     const normalizedPath = normalizePath(filePath)
     this.forward.set(normalizedPath, new Set())
     this.updateFile(normalizedPath, scannedFile)
+    this.retryUnresolved()
+  }
+
+  /**
+   * Registers a layout file discovered AFTER the initial build: attaches it
+   * to every existing route whose entry lives under the layout's directory
+   * (layouts bind by convention, not imports — audit D3).
+   */
+  registerLayoutFile(layoutPath: string): Set<string> {
+    const normalizedPath = normalizePath(layoutPath)
+    const layoutDir = normalizedPath.slice(0, normalizedPath.lastIndexOf('/'))
+    let descendants = this.layoutToDescendantRoutes.get(normalizedPath)
+    if (!descendants) {
+      descendants = new Set()
+      this.layoutToDescendantRoutes.set(normalizedPath, descendants)
+    }
+    for (const [routeId, route] of this.routes) {
+      if (route.entryFile.startsWith(layoutDir + '/')) {
+        descendants.add(routeId)
+        if (!route.layouts.includes(normalizedPath)) {
+          route.layouts.push(normalizedPath)
+        }
+      }
+    }
+    return descendants
   }
 
   /**
@@ -292,6 +366,16 @@ export class DependencyGraph {
       }
     }
     this.forward.delete(normalizedPath)
+    this.unresolved.delete(normalizedPath)
+
+    // A removed layout must stop claiming descendant routes
+    if (this.layoutToDescendantRoutes.has(normalizedPath)) {
+      this.layoutToDescendantRoutes.delete(normalizedPath)
+      for (const route of this.routes.values()) {
+        const layoutIndex = route.layouts.indexOf(normalizedPath)
+        if (layoutIndex !== -1) route.layouts.splice(layoutIndex, 1)
+      }
+    }
 
     // Remove reverse edges pointing to this file
     const importers = this.reverse.get(normalizedPath)
@@ -315,36 +399,10 @@ export class DependencyGraph {
     }
     this.entryFileToRouteId.delete(normalizedPath)
 
-    // Invalidate cache
-    if (importers) {
-      for (const importer of importers) {
-        this.invalidateCache(importer)
-      }
-    }
-    this.fileToRoutesCache.delete(normalizedPath)
-  }
-
-  /**
-   * Invalidates the cached fileToRoutes for a file and all its
-   * transitive importers in the reverse graph.
-   */
-  private invalidateCache(filePath: string): void {
-    const visited = new Set<string>()
-    const stack = [filePath]
-
-    while (stack.length > 0) {
-      const current = stack.pop()!
-      if (visited.has(current)) continue
-      visited.add(current)
-      this.fileToRoutesCache.delete(current)
-
-      const importers = this.reverse.get(current)
-      if (importers) {
-        for (const importer of importers) {
-          stack.push(importer)
-        }
-      }
-    }
+    // Surviving importers now hold a dangling specifier — record it so a
+    // recreate of this file reconnects their edges (audit D2). The mapper
+    // re-runs updateFile on them with their current scan, which records the
+    // now-unresolvable specifier via recordUnresolved.
   }
 
   /**

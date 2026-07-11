@@ -156,6 +156,29 @@ async function main() {
 
   process.on('SIGINT', () => cleanup(0))
   process.on('SIGTERM', () => cleanup(0))
+
+  // A watcher crash must NEVER take the dev server down with it (audit D17):
+  // log, drop to graceful degradation, and try to restart the watcher once
+  // the dust settles. The child dev server keeps running throughout.
+  const recoverWatcher = (source: string) => (err: unknown) => {
+    console.error(`[smart-hmr] ${source} — continuing WITHOUT killing the dev server:`, err)
+    try {
+      watcher?.stop()
+    } catch {}
+    watcher = null
+    if (!buildMode) {
+      setTimeout(async () => {
+        try {
+          watcher = await startWatcher(rootDir, { port, verbose })
+          console.log('[smart-hmr] Watcher recovered after crash')
+        } catch (restartErr) {
+          console.error('[smart-hmr] Watcher restart failed — smart HMR disabled for this session:', restartErr)
+        }
+      }, 2000)
+    }
+  }
+  process.on('uncaughtException', recoverWatcher('Uncaught exception'))
+  process.on('unhandledRejection', recoverWatcher('Unhandled rejection'))
 }
 
 function printHelp() {

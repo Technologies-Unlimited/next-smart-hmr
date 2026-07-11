@@ -44,7 +44,7 @@ describe('scanner import forms', () => {
     expect(scanned!.imports.map(i => i.specifier)).toContain('@/lib/side-effect')
   })
 
-  test.failing('a bare side-effect import must survive a LATER from-import (confirmed parser bug, audit 2026-07-11)', async () => {
+  test('a bare side-effect import must survive a LATER from-import (confirmed parser bug, audit 2026-07-11)', async () => {
     // STATIC_IMPORT_RE's optional from-group is lazy-multiline: for a bare
     // import it consumes ACROSS LINES until the next 'from', swallowing the
     // bare specifier (and merging the following import into one match).
@@ -57,7 +57,7 @@ describe('scanner import forms', () => {
     expect(specifiers).toContain('@/lib/b')
   })
 
-  test.failing('the canonical Next layout shape must keep its global-css edge (confirmed: css edge DROPPED → stale styling everywhere)', async () => {
+  test('the canonical Next layout shape must keep its global-css edge (confirmed: css edge DROPPED → stale styling everywhere)', async () => {
     // import './globals.css' first, then from-imports — the exact shape of
     // virtually every Next root layout. Confirmed captured: ONLY
     // './providers'; the css specifier is swallowed. Every edit to the
@@ -74,7 +74,7 @@ describe('scanner import forms', () => {
     expect(specifiers).toContain('./providers')
   })
 
-  test.failing('parses "export * as ns from" (missed edge → stale)', async () => {
+  test('parses "export * as ns from" (missed edge → stale)', async () => {
     const scanned = await scanSnippet(`export * as helpers from './helpers'\n`)
     expect(scanned!.imports.map(i => i.specifier)).toContain('./helpers')
   })

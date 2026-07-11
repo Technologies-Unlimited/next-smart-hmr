@@ -129,7 +129,20 @@ shared providers).
 
 ### Graceful Degradation
 
-If the watcher isn't running or crashes, the client-side interceptor stays inactive. All HMR messages pass through unfiltered. Zero breakage — identical to stock Next.js.
+If the watcher isn't running or crashes, the client-side interceptor stays inactive. All HMR messages pass through unfiltered. Zero breakage — identical to stock Next.js. The client reconnects forever with capped backoff, and a crashed watcher self-heals without ever taking the dev server down with it.
+
+### Never-stale guarantees (v1.3.0)
+
+The failure direction that matters is a tab going SILENTLY STALE (suppressing an update it needed). v1.3.0 closes every audited path to it:
+
+- **Reconciliation heartbeat**: the watcher periodically sweeps the filesystem against its graph (`reconcileIntervalMs`, default 60s) and immediately on suspicious events (directory renames, null-filename events) — missed fs events (Windows buffer overflows under codegen storms, editor quirks, upstream watcher bugs) heal instead of persisting.
+- **Hold window**: an unmatched `serverComponentChanges` on a visible tab is held briefly (`holdMs`, default 300ms) awaiting a fresher broadcast — Turbopack's push can beat the watcher for fast recompiles; deciding instantly wrong-suppressed the edited route's own tab.
+- **Sequence numbers**: broadcasts carry a monotonic `seq`; a gap tells the client its knowledge is incomplete and filtering degrades to pass-through until fresh knowledge arrives.
+- **Unresolved-import retry**: files referenced before they exist (same-batch scaffolds, delete-then-recreate) reconnect their edges the moment they appear.
+- **Root config files** (`.env*`, `next.config.*`, `tsconfig.json`) broadcast `'*'` — Next global-invalidates on them and every tab must react.
+- **Refresh-hash forwarding**: suppressed updates record Next's HMR refresh hash and re-apply it before the catch-up refresh, so `use cache` dev content can't stay keyed to a stale hash.
+
+One Next behavior to know about: `experimental.serverComponentsHmrCache` (default on) caches fetches across HMR refreshes until a navigation/full reload. If your dev workflow needs every refresh to hit live data, disable it in `next.config` — the tool cannot compensate for it.
 
 ## Configuration
 

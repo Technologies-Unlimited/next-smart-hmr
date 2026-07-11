@@ -5,6 +5,8 @@ export interface SmartHMRRoutesMessage {
   affectedRoutes: string[]
   changedFiles: string[]
   timestamp: number
+  /** Monotonic broadcast counter — a gap tells the client it missed knowledge. */
+  seq?: number
   /** True when affectedRoutes is the conservative '*' because a changed file was untraceable. */
   fallback?: boolean
 }
@@ -79,6 +81,10 @@ export interface SmartHMRConfig {
   routeOverrides: Record<string, string[]>
   /** Fraction of total routes that must be affected before broadcasting '*' (all routes). Default: 0.75. Set to 1.0 to disable. */
   collapseThreshold: number
+  /** Periodic filesystem reconciliation interval (ms) — heals missed fs
+   *  events (storms, directory renames, watcher blind spots). 0 disables.
+   *  Default: 60000. */
+  reconcileIntervalMs: number
 }
 
 export const DEFAULT_CONFIG: SmartHMRConfig = {
@@ -89,6 +95,7 @@ export const DEFAULT_CONFIG: SmartHMRConfig = {
   exclude: ['**/*.test.*', '**/__tests__/**', '**/node_modules/**'],
   routeOverrides: {},
   collapseThreshold: 0.75,
+  reconcileIntervalMs: 60000,
 }
 
 // ─── Client-Side State ───
@@ -115,4 +122,7 @@ export interface SmartHMRProps {
   debug?: boolean
   /** How long a watcher broadcast stays part of the matching union (ms). Default 45000. */
   unionWindowMs?: number
+  /** How long an unmatched serverComponentChanges is held awaiting a fresher
+   *  broadcast before final suppression (ms). Default 300. */
+  holdMs?: number
 }
