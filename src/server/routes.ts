@@ -37,11 +37,12 @@ const ROUTE_ASSOCIATED_FILES = new Set([
   'template.ts',
 ])
 
-// Route group pattern: (group-name)/ anywhere, or (group-name) as the
-// TERMINAL segment (app/(marketing)/page.tsx is served at '/' — the old
-// trailing-slash-only regex left '/(marketing)' in the routeId, which can
-// never match a real pathname; audit 2026-07-11 D7).
-const ROUTE_GROUP_RE = /\([^)]+\)(\/|$)/g
+// Route group pattern: a WHOLE segment of the form (group-name) — anywhere,
+// including terminal (app/(marketing)/page.tsx is served at '/'; audit D7).
+// Anchored to segment boundaries: a directory like foo(1) is NOT a route
+// group and must survive into the routeId (re-audit S7). The lookahead
+// keeps the following slash so consecutive groups (a)/(b)/ both match.
+const ROUTE_GROUP_RE = /(^|\/)\([^)]+\)(?=\/|$)/g
 
 /**
  * Converts a filesystem path relative to the app directory into a route ID.
@@ -56,8 +57,8 @@ export function pathToRouteId(relativePath: string): string {
   // Remove the filename
   let dir = normalizePath(dirname(relativePath))
 
-  // Strip route groups
-  dir = dir.replace(ROUTE_GROUP_RE, '')
+  // Strip route groups (keep the captured leading separator)
+  dir = dir.replace(ROUTE_GROUP_RE, '$1')
 
   // Clean up
   if (dir === '.') return '/'
