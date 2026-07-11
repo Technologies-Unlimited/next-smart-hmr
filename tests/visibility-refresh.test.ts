@@ -97,6 +97,32 @@ describe('visibility catch-up refresh', () => {
     cleanup()
   })
 
+  test.failing('catches up at ATTACH time when pendingRelevant is already true and the tab is visible (hydrate-after-focus)', async () => {
+    // Confirmed gap (audit 2026-07-11): a hidden, rAF-throttled tab never
+    // hydrates; the interceptor (inline script) suppresses a relevant update
+    // and sets pendingRelevant=true. The user focuses the tab; hydration
+    // completes and SmartHMRClient attaches this listener AFTER the
+    // visibilitychange event already fired. Nothing checks state at attach
+    // time, so the catch-up is LOST — the tab shows pre-churn content until
+    // the next hide/show cycle. Intended behavior: check on attach.
+    ;(globalThis as any).window.__SMART_HMR_STATE__ = {
+      suppressedCount: 5,
+      pendingRelevant: true,
+      debug: false,
+    }
+    fakeDocument.visibilityState = 'visible'
+    let refreshCount = 0
+    const cleanup = setupVisibilityRefresh(() => {
+      refreshCount++
+    })
+
+    // No visibilitychange fires — it already happened before attach
+    await settleCatchUpTimer()
+
+    expect(refreshCount).toBe(1)
+    cleanup()
+  })
+
   test('does not refresh if the tab is hidden again before the settle delay', async () => {
     ;(globalThis as any).window.__SMART_HMR_STATE__ = {
       suppressedCount: 1,
