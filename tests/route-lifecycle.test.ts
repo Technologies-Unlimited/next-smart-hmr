@@ -111,4 +111,13 @@ describe('pathToRouteId — route group edge cases (confirmed defect: unmatchabl
     expect(pathToRouteId('(marketing)/page.tsx')).toBe('/')
     expect(pathToRouteId('dashboard/(overview)/page.tsx')).toBe('/dashboard')
   })
+
+  test('a parenthesized NON-group segment survives (re-audit S7: foo(1) is not a route group)', () => {
+    // Only WHOLE segments of the form (name) are Next route groups. A
+    // directory like report(v1) is a literal path segment — over-stripping
+    // it produced an unmatchable routeId.
+    expect(pathToRouteId('report(v1)/page.tsx')).toBe('/report(v1)')
+    expect(pathToRouteId('docs/api(beta)/page.tsx')).toBe('/docs/api(beta)')
+    expect(pathToRouteId('(a)/(b)/page.tsx')).toBe('/')
+  })
 })

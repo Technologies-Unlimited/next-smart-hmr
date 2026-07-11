@@ -308,15 +308,26 @@ export async function startWatcher(
   // compares the filesystem against the graph's knowledge and feeds any
   // drift through the normal pipeline (content hashing dedups no-ops).
   let reconcileInFlight = false
+  let reconcileQueued = false
   let reconcileTimer: ReturnType<typeof setTimeout> | null = null
 
   async function reconcile(): Promise<void> {
-    if (reconcileInFlight) return
+    if (reconcileInFlight) {
+      // An event-driven trigger (directory rename) landing mid-sweep must
+      // not be dropped — the in-flight sweep may already be past the
+      // renamed subtree. Queue exactly one follow-up.
+      reconcileQueued = true
+      return
+    }
     reconcileInFlight = true
     try {
       const known = mapper.listKnownFiles()
       const seen = new Set<string>()
 
+      // Drain each glob iterator FIRST, without interleaved awaits, then
+      // stat separately — keeps the scan itself synchronous-per-iterator
+      // and immune to iterator/await interleaving quirks.
+      const found: string[] = []
       for (const pattern of config.include) {
         const fullPattern = pattern.endsWith('/**')
           ? `${pattern}/*.{ts,tsx,js,jsx,css}`
@@ -327,21 +338,25 @@ export async function startWatcher(
           // Apply the SAME exclusions as the scanner — without this the
           // sweep imported every excluded test file into the graph
           if (isExcluded(normalizedPath.slice(normalizedRoot.length + 1))) continue
-          seen.add(normalizedPath)
-          const knownMtime = known.get(normalizedPath)
-          if (knownMtime === undefined) {
-            // File the watcher never told us about
+          found.push(normalizedPath)
+        }
+      }
+
+      for (const normalizedPath of found) {
+        seen.add(normalizedPath)
+        const knownMtime = known.get(normalizedPath)
+        if (knownMtime === undefined) {
+          // File the watcher never told us about
+          pendingChanges.add(normalizedPath)
+          continue
+        }
+        try {
+          const fileStat = await stat(normalizedPath)
+          if (fileStat.mtimeMs !== knownMtime) {
             pendingChanges.add(normalizedPath)
-            continue
           }
-          try {
-            const fileStat = await stat(normalizedPath)
-            if (fileStat.mtimeMs !== knownMtime) {
-              pendingChanges.add(normalizedPath)
-            }
-          } catch {
-            pendingChanges.add(normalizedPath)
-          }
+        } catch {
+          pendingChanges.add(normalizedPath)
         }
       }
 
@@ -362,6 +377,10 @@ export async function startWatcher(
       console.error('[smart-hmr] Reconcile sweep failed:', err)
     } finally {
       reconcileInFlight = false
+      if (reconcileQueued) {
+        reconcileQueued = false
+        scheduleReconcile(50)
+      }
     }
   }
 
@@ -502,23 +521,33 @@ export async function startWatcher(
     }
   }
 
-  // Root config files Next global-invalidates on (non-recursive; audit D10)
+  // Root config files Next global-invalidates on (non-recursive; audit D10).
+  // Re-arms on error like the source watchers: a single transient root
+  // fs.watch error must not silently disable .env/next.config invalidation
+  // for the rest of the session (re-audit S2).
   let rootWatcher: ReturnType<typeof watch> | null = null
-  try {
-    rootWatcher = watch(normalizedRoot, { recursive: false }, (_event, filename) => {
-      if (!filename) return
-      const name = basename(normalizePath(filename))
-      if (GLOBAL_INVALIDATION_FILES.has(name)) {
-        broadcastGlobalInvalidation(name)
-      }
-    })
-    rootWatcher.on('error', () => {
-      // Non-critical — the reconcile sweep still covers source drift
-      rootWatcher = null
-    })
-  } catch {
-    // Non-critical
+  function armRootWatcher(): void {
+    try {
+      rootWatcher = watch(normalizedRoot, { recursive: false }, (_event, filename) => {
+        if (!filename) return
+        const name = basename(normalizePath(filename))
+        if (GLOBAL_INVALIDATION_FILES.has(name)) {
+          broadcastGlobalInvalidation(name)
+        }
+      })
+      rootWatcher.on('error', err => {
+        console.error('[smart-hmr] Root config watch error — re-arming:', err)
+        try {
+          rootWatcher?.close()
+        } catch {}
+        rootWatcher = null
+        setTimeout(armRootWatcher, 1000)
+      })
+    } catch (err) {
+      console.error('[smart-hmr] Could not watch root config files:', err)
+    }
   }
+  armRootWatcher()
 
   // Periodic reconciliation heartbeat — the umbrella net for every missed
   // fs event class (audit X1)

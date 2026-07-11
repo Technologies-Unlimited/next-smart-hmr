@@ -160,8 +160,13 @@ async function main() {
   // A watcher crash must NEVER take the dev server down with it (audit D17):
   // log, drop to graceful degradation, and try to restart the watcher once
   // the dust settles. The child dev server keeps running throughout.
+  let recoveryInProgress = false
   const recoverWatcher = (source: string) => (err: unknown) => {
     console.error(`[smart-hmr] ${source} — continuing WITHOUT killing the dev server:`, err)
+    // Single-flight: overlapping faults must not spawn overlapping restarts
+    // (two timers racing to bind the same port; re-audit S4)
+    if (recoveryInProgress) return
+    recoveryInProgress = true
     try {
       watcher?.stop()
     } catch {}
@@ -173,8 +178,12 @@ async function main() {
           console.log('[smart-hmr] Watcher recovered after crash')
         } catch (restartErr) {
           console.error('[smart-hmr] Watcher restart failed — smart HMR disabled for this session:', restartErr)
+        } finally {
+          recoveryInProgress = false
         }
       }, 2000)
+    } else {
+      recoveryInProgress = false
     }
   }
   process.on('uncaughtException', recoverWatcher('Uncaught exception'))

@@ -146,8 +146,12 @@ export class RouteMapper {
         const previous = this.scannedFiles.get(normalizedPath)
         const rescan = await rescanFile(normalizedPath)
 
-        // mtime-only bump — content identical, nothing really changed
+        // mtime-only bump — content identical, nothing really changed.
+        // Store the fresh scan anyway so the recorded mtime advances —
+        // otherwise every reconcile sweep re-flags the file as drifted and
+        // re-hashes it forever (re-audit S6).
         if (rescan && previous && previous.contentHash === rescan.contentHash) {
+          this.scannedFiles.set(normalizedPath, rescan)
           skipped.push(normalizedPath)
           continue
         }

@@ -57,8 +57,9 @@ export function pathToRouteId(relativePath: string): string {
   // Remove the filename
   let dir = normalizePath(dirname(relativePath))
 
-  // Strip route groups (keep the captured leading separator)
-  dir = dir.replace(ROUTE_GROUP_RE, '$1')
+  // Strip route groups (keep the captured leading separator), then collapse
+  // the doubled slash left when a group sat between two segments
+  dir = dir.replace(ROUTE_GROUP_RE, '$1').replace(/\/{2,}/g, '/')
 
   // Clean up
   if (dir === '.') return '/'
