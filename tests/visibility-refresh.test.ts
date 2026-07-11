@@ -177,3 +177,34 @@ describe('visibility catch-up refresh', () => {
     cleanup()
   })
 })
+
+describe('visibility catch-up — v1.3.0 re-audit fixes', () => {
+  test('cleanup during a pending catch-up RESTORES pendingRelevant (React Strict Mode double-invoke)', async () => {
+    // Strict Mode mounts, cleans up, and re-mounts effects in dev. The
+    // attach-time catch-up consumes the flag and arms a 300ms timer; the
+    // immediate cleanup cleared the timer WITHOUT restoring the flag, so
+    // the second mount saw no debt — catch-up permanently erased.
+    const state = {
+      suppressedCount: 2,
+      pendingRelevant: true,
+      debug: false,
+    }
+    ;(globalThis as any).window.__SMART_HMR_STATE__ = state
+    fakeDocument.visibilityState = 'visible'
+    let refreshCount = 0
+
+    // First Strict Mode invocation: attach (consumes flag) + immediate cleanup
+    const cleanup1 = setupVisibilityRefresh(() => {
+      refreshCount++
+    })
+    cleanup1()
+    expect(state.pendingRelevant).toBe(true) // restored by cleanup
+
+    // Second invocation: the debt is still there and catches up normally
+    setupVisibilityRefresh(() => {
+      refreshCount++
+    })
+    await settleCatchUpTimer()
+    expect(refreshCount).toBe(1)
+  })
+})

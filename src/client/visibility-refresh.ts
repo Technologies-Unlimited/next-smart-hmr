@@ -83,6 +83,15 @@ export function setupVisibilityRefresh(
 
   return () => {
     document.removeEventListener('visibilitychange', handleVisibilityChange)
-    if (catchUpTimer) clearTimeout(catchUpTimer)
+    if (catchUpTimer) {
+      clearTimeout(catchUpTimer)
+      catchUpTimer = null
+      // The pending catch-up consumed pendingRelevant when scheduled —
+      // restore it or the debt is erased. React Strict Mode double-invokes
+      // effects in dev, so WITHOUT this the attach-time catch-up was
+      // consumed by the first (immediately-cleaned-up) invocation and lost.
+      const state = (window as any).__SMART_HMR_STATE__
+      if (state) state.pendingRelevant = true
+    }
   }
 }

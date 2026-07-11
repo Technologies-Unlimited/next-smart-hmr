@@ -371,3 +371,49 @@ describe('client interceptor — hidden-tab relevance tracking', () => {
     expect(env.state.pendingRelevant).toBe(true)
   })
 })
+
+describe('client interceptor — v1.3.0 re-audit fixes', () => {
+  test('a message held while visible is NOT delivered to a now-hidden tab; it becomes a pendingRelevant debt', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/alpha', holdMs: 400 })
+    env.broadcastRoutes(['/beta']) // nomatch knowledge → the SCC will be held
+    env.sendHMR({ type: 'serverComponentChanges', hash: 'h1' })
+    expect(env.received.length).toBe(0) // held
+
+    env.setVisibility(false) // user switches away during the hold
+    env.broadcastRoutes(['/alpha']) // the late matching broadcast arrives
+
+    // Hidden tabs must not receive deliveries (rAF-throttled refresh can
+    // no-op) — the debt routes into the catch-up path instead
+    expect(env.received.length).toBe(0)
+    expect(env.state.pendingRelevant).toBe(true)
+  })
+
+  test('held (older) messages are finalized BEFORE a newer pass-through SCC (order preserved)', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/alpha', holdMs: 5000 })
+    env.broadcastRoutes(['/beta'])
+    env.sendHMR({ type: 'serverComponentChanges', hash: 'old' }) // held
+    expect(env.received.length).toBe(0)
+
+    // Watcher dies → unknown relevance → the next SCC passes through.
+    // The held older message must be decided FIRST, not trail afterwards.
+    env.watcherSocket.onclose?.()
+    env.sendHMR({ type: 'serverComponentChanges', hash: 'new' })
+
+    expect(env.received.length).toBe(2)
+    expect(JSON.parse(env.received[0]).hash).toBe('old')
+    expect(JSON.parse(env.received[1]).hash).toBe('new')
+  })
+
+  test('a DELIVERED SCC clears lastSuppressedHash (an older recorded hash must never regress the cookie)', async () => {
+    const env = await bootstrapEnvironment({ pathname: '/alpha', holdMs: 60 })
+    env.broadcastRoutes(['/beta'])
+    env.sendHMR({ type: 'serverComponentChanges', hash: 'stale-hash' })
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120)) // hold expires → suppressed
+    expect(env.state.lastSuppressedHash).toBe('stale-hash')
+
+    env.broadcastRoutes(['/alpha'])
+    env.sendHMR({ type: 'serverComponentChanges', hash: 'newer-hash' }) // delivered
+    expect(env.received.length).toBe(1)
+    expect(env.state.lastSuppressedHash).toBe(null)
+  })
+})

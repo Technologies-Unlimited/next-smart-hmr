@@ -160,35 +160,62 @@ export function getBootstrapScript(options: {
 
   var heldMessages = [];
 
+  // Final decision for one held message with CURRENT knowledge. A tab that
+  // went hidden while the message was held must NOT receive a delivery
+  // (rAF-throttled hidden tabs can no-op the refresh) — route it into the
+  // suppress/pendingRelevant path so the focus catch-up covers it.
+  function decideHeld(held, source) {
+    var rel = relevance();
+    var hidden = document.visibilityState !== "visible";
+    if (hidden) {
+      suppress("held message decided while hidden (" + source + ")", rel !== "nomatch", held.msg);
+      return;
+    }
+    if (rel === "match" || rel === "unknown") {
+      log("Releasing held message (" + source + ", " + rel + ")");
+      state.lastSuppressedHash = null;
+      held.deliver();
+    } else {
+      suppress("held message expired without a matching broadcast", false, held.msg);
+    }
+  }
+
   function releaseHeld() {
     // A fresh broadcast arrived — re-evaluate every held message
     for (var i = heldMessages.length - 1; i >= 0; i--) {
       var held = heldMessages[i];
       var rel = relevance();
-      if (rel === "match" || rel === "unknown") {
+      var hidden = document.visibilityState !== "visible";
+      if (hidden || rel === "match" || rel === "unknown") {
         clearTimeout(held.timer);
         heldMessages.splice(i, 1);
-        log("Releasing held message after fresh broadcast (" + rel + ")");
-        held.deliver();
+        decideHeld(held, "fresh broadcast");
       }
+    }
+  }
+
+  // Preserve HMR message ORDER: before letting a newer serverComponentChanges
+  // through, finalize every held (older) one with current knowledge —
+  // otherwise a held older compile could deliver AFTER a newer one and
+  // regress Next's refresh-hash cookie.
+  function flushHeld(source) {
+    while (heldMessages.length > 0) {
+      var held = heldMessages.shift();
+      clearTimeout(held.timer);
+      decideHeld(held, source);
     }
   }
 
   function holdMessage(msg, deliver) {
     var held = {
+      msg: msg,
       deliver: deliver,
       timer: null
     };
     held.timer = setTimeout(function() {
       var index = heldMessages.indexOf(held);
       if (index !== -1) heldMessages.splice(index, 1);
-      var rel = relevance();
-      if (rel === "match" || rel === "unknown") {
-        log("Releasing held message on timeout (" + rel + ")");
-        deliver();
-      } else {
-        suppress("held message expired without a matching broadcast", false, msg);
-      }
+      decideHeld(held, "timeout");
     }, HOLD_MS);
     heldMessages.push(held);
   }
@@ -291,6 +318,11 @@ export function getBootstrapScript(options: {
       var hidden = document.visibilityState !== "visible";
 
       if (msg.type === "serverComponentChanges") {
+        // Finalize older held messages FIRST so deliveries stay in order
+        // (an old held compile delivered after a newer one would regress
+        // Next's refresh-hash cookie)
+        if (heldMessages.length > 0) flushHeld("newer SCC arrived");
+
         var rel = relevance();
 
         if (hidden) {
@@ -304,7 +336,10 @@ export function getBootstrapScript(options: {
           return holdMessage(msg, deliver);
         }
 
-        // "match" or "unknown" (graceful degradation) — pass through
+        // "match" or "unknown" (graceful degradation) — pass through. Next
+        // will advance its refresh-hash cookie itself, so any OLDER recorded
+        // suppressed hash must not be applied by a later catch-up.
+        state.lastSuppressedHash = null;
         log("Allowing refresh for", state.pathname, "(" + rel + ")");
         return deliver();
       }
