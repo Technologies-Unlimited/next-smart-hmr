@@ -1,6 +1,12 @@
 /**
  * Sets up a visibility change listener that triggers a catch-up refresh
- * when a tab becomes visible after having HMR updates suppressed.
+ * when a tab becomes visible after having missed a RELEVANT update.
+ *
+ * The gate is state.pendingRelevant — set only when a suppressed update
+ * matched (or might have matched) THIS tab's route. It must NOT be
+ * suppressedCount: that counts deliberately-ignored updates for OTHER
+ * routes, which under multi-agent churn is always nonzero — the old
+ * condition made every tab hard-refresh on every focus.
  *
  * Returns a cleanup function to remove the listener.
  */
@@ -20,15 +26,16 @@ export function setupVisibilityRefresh(
     }
 
     const state = (window as any).__SMART_HMR_STATE__
-    if (!state || state.suppressedCount === 0) return
+    if (!state || !state.pendingRelevant) return
 
-    // Tab became visible and has suppressed updates — catch up
+    // Tab became visible after missing a relevant update — catch up
+    state.pendingRelevant = false
     const count = state.suppressedCount
     state.suppressedCount = 0
 
     if (state.debug) {
       console.log(
-        `[smart-hmr] Tab visible — catching up on ${count} suppressed update(s)`
+        `[smart-hmr] Tab visible — catching up on a relevant update (${count} total suppressed)`
       )
     }
 

@@ -97,6 +97,7 @@ export class RouteMapper {
           return {
             routes,
             reasons: new Map([[pattern, [`config override: ${pattern}`]]]),
+            untraced: [],
           }
         }
       }

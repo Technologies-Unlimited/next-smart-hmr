@@ -5,6 +5,8 @@ export interface SmartHMRRoutesMessage {
   affectedRoutes: string[]
   changedFiles: string[]
   timestamp: number
+  /** True when affectedRoutes is the conservative '*' because a changed file was untraceable. */
+  fallback?: boolean
 }
 
 export interface SmartHMRConnectedMessage {
@@ -37,11 +39,26 @@ export interface ScannedFile {
   imports: ParsedImport[]
   boundary: 'server' | 'client' | null
   mtimeMs: number
+  /** Hash of the file content — used to skip mtime-only bumps (e.g. codegen utimesSync). */
+  contentHash: string
 }
 
 export interface AffectedRoutesResult {
   routes: string[]
   reasons: Map<string, string[]>
+  /** Changed files the graph knows nothing about — the caller must escalate conservatively. */
+  untraced: string[]
+}
+
+/** Result of processing a debounced batch of filesystem changes. */
+export interface ProcessChangesResult {
+  routes: string[]
+  reasons: Map<string, string[]>
+  untraced: string[]
+  /** Files dropped because their content is unchanged (mtime-only bump). */
+  skipped: string[]
+  /** False when the whole batch was content-unchanged — nothing to broadcast. */
+  broadcast: boolean
 }
 
 export interface GraphStats {
@@ -79,8 +96,15 @@ export const DEFAULT_CONFIG: SmartHMRConfig = {
 export interface SmartHMRState {
   enabled: boolean
   pathname: string | null
+  /** Latest broadcast — kept for debugging; matching uses the rolling `recent` union. */
   affectedRoutes: string[] | null
+  /** Rolling window of recent broadcasts — matching unions these to absorb the
+   *  race between the watcher socket and Next's HMR socket. */
+  recent: Array<{ routes: string[]; ts: number }>
   suppressedCount: number
+  /** True when a suppressed update may have affected THIS tab's route —
+   *  the only condition under which the visibility catch-up refreshes. */
+  pendingRelevant: boolean
   debug: boolean
 }
 
@@ -89,4 +113,6 @@ export interface SmartHMRState {
 export interface SmartHMRProps {
   port?: number
   debug?: boolean
+  /** How long a watcher broadcast stays part of the matching union (ms). Default 45000. */
+  unionWindowMs?: number
 }

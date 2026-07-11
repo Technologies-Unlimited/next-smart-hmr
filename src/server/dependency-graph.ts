@@ -115,11 +115,43 @@ export class DependencyGraph {
    * until we reach route entry points (page.tsx) or layout files.
    */
   getAffectedRoutes(changedFiles: string[]): AffectedRoutesResult {
+    const { ids, reasons, untraced } = this.getAffectedRouteIds(changedFiles)
+    return {
+      routes: this.patternsFor(ids),
+      reasons,
+      untraced,
+    }
+  }
+
+  /**
+   * Raw route-ID version of getAffectedRoutes — no pattern collapsing.
+   * `untraced` lists changed files the graph knows NOTHING about (not a node,
+   * not a route entry, not a layout): the caller must escalate those
+   * conservatively. A known file whose walk reaches zero routes is NOT
+   * untraced — it provably affects nothing that is currently routable.
+   */
+  getAffectedRouteIds(changedFiles: string[]): {
+    ids: Set<string>
+    reasons: Map<string, string[]>
+    untraced: string[]
+  } {
     const affectedRoutes = new Set<string>()
     const reasons = new Map<string, string[]>()
+    const untraced: string[] = []
 
     for (const changedFile of changedFiles) {
       const normalizedChanged = normalizePath(changedFile)
+
+      const isKnown =
+        this.forward.has(normalizedChanged) ||
+        this.reverse.has(normalizedChanged) ||
+        this.entryFileToRouteId.has(normalizedChanged) ||
+        this.layoutToDescendantRoutes.has(normalizedChanged)
+      if (!isKnown) {
+        untraced.push(normalizedChanged)
+        continue
+      }
+
       const visited = new Set<string>()
       const stack = [normalizedChanged]
 
@@ -162,12 +194,31 @@ export class DependencyGraph {
       }
     }
 
-    // Convert route IDs to route patterns
-    const routePatterns = routesToPatterns(affectedRoutes, this.routes, this.collapseThreshold)
+    return { ids: affectedRoutes, reasons, untraced }
+  }
 
-    return {
-      routes: routePatterns,
-      reasons,
+  /** Collapses a set of route IDs into client-matchable patterns. */
+  patternsFor(affectedRouteIds: Set<string>): string[] {
+    return routesToPatterns(affectedRouteIds, this.routes, this.collapseThreshold)
+  }
+
+  /**
+   * Registers a route discovered AFTER the initial build (an agent creating
+   * a new page.tsx/route.ts) so it participates in matching immediately.
+   */
+  registerRoute(route: RouteEntry): void {
+    this.routes.set(route.routeId, route)
+    this.entryFileToRouteId.set(route.entryFile, route.routeId)
+    for (const colocatedFile of route.colocatedFiles) {
+      this.entryFileToRouteId.set(colocatedFile, route.routeId)
+    }
+    for (const layoutPath of route.layouts) {
+      let descendants = this.layoutToDescendantRoutes.get(layoutPath)
+      if (!descendants) {
+        descendants = new Set()
+        this.layoutToDescendantRoutes.set(layoutPath, descendants)
+      }
+      descendants.add(route.routeId)
     }
   }
 
@@ -251,7 +302,17 @@ export class DependencyGraph {
     }
     this.reverse.delete(normalizedPath)
 
-    // Remove from route lookups
+    // Remove from route lookups — a deleted entry file unregisters its route
+    const removedRouteId = this.entryFileToRouteId.get(normalizedPath)
+    if (removedRouteId) {
+      const route = this.routes.get(removedRouteId)
+      if (route && route.entryFile === normalizedPath) {
+        this.routes.delete(removedRouteId)
+        for (const descendants of this.layoutToDescendantRoutes.values()) {
+          descendants.delete(removedRouteId)
+        }
+      }
+    }
     this.entryFileToRouteId.delete(normalizedPath)
 
     // Invalidate cache
@@ -320,13 +381,21 @@ function routesToPatterns(
   allRoutes: Map<string, RouteEntry>,
   collapseThreshold = 0.75
 ): string[] {
-  // If more than collapseThreshold of all page routes are affected, broadcast to all
+  if (affectedRouteIds.size === 0) return []
+
+  // If more than collapseThreshold of all PAGE routes are affected, broadcast
+  // to all. Compare pages to pages — counting affected API routes against the
+  // page total made API-heavy fan-outs collapse to '*' spuriously.
   const pageRoutes = [...allRoutes.values()].filter(
     r => r.routeType === 'page'
   )
+  const affectedPageCount = [...affectedRouteIds].filter(
+    id => allRoutes.get(id)?.routeType === 'page'
+  ).length
   if (
     collapseThreshold < 1.0 &&
-    affectedRouteIds.size >= pageRoutes.length * collapseThreshold
+    pageRoutes.length > 0 &&
+    affectedPageCount >= pageRoutes.length * collapseThreshold
   ) {
     return ['*']
   }
@@ -385,11 +454,15 @@ function routesToPatterns(
     }
   }
 
-  // If no patterns could be collapsed, return exact route IDs instead of '*'
+  // If no patterns could be collapsed, return exact route IDs
   if (patterns.length === 0 && affectedRouteIds.size > 0) {
     return [...affectedRouteIds]
   }
-  return patterns.length > 0 ? patterns : ['*']
+  // NEVER fall back to '*' here: an empty affected set from a KNOWN file means
+  // "this change affects no routable surface" — broadcasting '*' for it was
+  // the root of the all-tab refresh storms (25% of live broadcasts, 2026-07-11).
+  // Conservative escalation for UNKNOWN files happens in RouteMapper.processChanges.
+  return patterns
 }
 
 function addReason(

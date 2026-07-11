@@ -85,6 +85,15 @@ export async function startWatcher(
         )
       }
 
+      // Recent-broadcast ring buffer — the "why did my tab refresh?" endpoint.
+      // Before this existed, over-broadcasts were invisible (verbose logs go
+      // only to the dev-server terminal).
+      if (url.pathname === '/recent') {
+        return new Response(JSON.stringify(recentBroadcasts, null, 2), {
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
       return new Response('smart-hmr watcher', { status: 200 })
     },
     websocket: {
@@ -122,58 +131,101 @@ export async function startWatcher(
 
   console.log(`[smart-hmr] WebSocket server on ws://localhost:${server.port}`)
 
-  // File change debouncing
+  // File change debouncing. Trailing debounce with a max-wait cap so a
+  // sustained multi-agent edit stream cannot defer the flush indefinitely.
+  const DEBOUNCE_MAX_WAIT_MS = 1000
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let firstPendingAt: number | null = null
   const pendingChanges = new Set<string>()
 
-  function flushChanges() {
+  // Ring buffer of recent broadcasts, served at /recent for diagnosability
+  const RECENT_LIMIT = 100
+  const recentBroadcasts: Array<{
+    timestamp: number
+    changedFiles: string[]
+    affectedRoutes: string[]
+    untraced: string[]
+    skipped: string[]
+    broadcast: boolean
+  }> = []
+
+  // Serialize flushes — concurrent graph mutation from overlapping async
+  // flushes would corrupt edge bookkeeping under sustained agent churn
+  let flushChain: Promise<void> = Promise.resolve()
+
+  function flushChanges(): Promise<void> {
+    flushChain = flushChain.then(() => flushBatch())
+    return flushChain
+  }
+
+  async function flushBatch(): Promise<void> {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
+    }
+    firstPendingAt = null
     if (pendingChanges.size === 0) return
 
     const changedFiles = [...pendingChanges]
     pendingChanges.clear()
 
-    // Update the graph for each changed file
-    const updatePromises = changedFiles.map(async (file) => {
-      try {
-        await mapper.handleFileChange(file)
-      } catch (err) {
-        if (config.verbose) {
-          console.error(`[smart-hmr] Error updating graph for ${file}:`, err)
-        }
-      }
-    })
-
-    Promise.all(updatePromises).then(() => {
-      // Query affected routes
-      const result = mapper.getAffectedRoutes(changedFiles)
-
+    let result
+    try {
+      result = await mapper.processChanges(changedFiles)
+    } catch (err) {
       if (config.verbose) {
-        console.log(
-          `[smart-hmr] Changed: ${changedFiles.map(f => f.split('/').pop()).join(', ')} → routes: ${result.routes.join(', ')}`
-        )
+        console.error(`[smart-hmr] Error processing changes:`, err)
       }
+      return
+    }
 
-      // Broadcast to all connected clients
-      const message: SmartHMRMessage = {
-        type: 'smart-hmr:routes',
-        affectedRoutes: result.routes,
-        changedFiles: changedFiles.map(f =>
-          f.startsWith(normalizedRoot)
-            ? f.slice(normalizedRoot.length + 1)
-            : f
-        ),
-        timestamp: Date.now(),
-      }
+    const relativeChanged = changedFiles.map(f =>
+      f.startsWith(normalizedRoot) ? f.slice(normalizedRoot.length + 1) : f
+    )
 
-      const payload = JSON.stringify(message)
-      for (const client of clients) {
-        try {
-          client.send(payload)
-        } catch {
-          // Client disconnected; will be cleaned up on close event
-        }
-      }
+    recentBroadcasts.push({
+      timestamp: Date.now(),
+      changedFiles: relativeChanged,
+      affectedRoutes: result.routes,
+      untraced: result.untraced,
+      skipped: result.skipped.map(f =>
+        f.startsWith(normalizedRoot) ? f.slice(normalizedRoot.length + 1) : f
+      ),
+      broadcast: result.broadcast,
     })
+    if (recentBroadcasts.length > RECENT_LIMIT) recentBroadcasts.shift()
+
+    if (config.verbose) {
+      const skippedNote = result.skipped.length
+        ? ` (skipped ${result.skipped.length} content-unchanged)`
+        : ''
+      const fallbackNote = result.untraced.length
+        ? ` [fallback '*' — untraced: ${result.untraced.join(', ')}]`
+        : ''
+      console.log(
+        `[smart-hmr] Changed: ${changedFiles.map(f => f.split('/').pop()).join(', ')} → routes: ${result.routes.join(', ') || '(none)'}${skippedNote}${fallbackNote}`
+      )
+    }
+
+    // A batch of pure mtime bumps (codegen utimesSync) broadcasts nothing
+    if (!result.broadcast) return
+
+    const message: SmartHMRMessage = {
+      type: 'smart-hmr:routes',
+      affectedRoutes: result.routes,
+      changedFiles: relativeChanged,
+      timestamp: Date.now(),
+      ...(result.untraced.length > 0 ? { fallback: true } : {}),
+    }
+
+    const payload = JSON.stringify(message)
+    for (const client of clients) {
+      try {
+        client.send(payload)
+      } catch {
+        // Client disconnected; will be cleaned up on close event
+      }
+    }
   }
 
   // Determine watch directories (only include dirs that actually exist)
@@ -234,9 +286,18 @@ export async function startWatcher(
         const fullPath = normalizePath(resolve(dir, normalizedFilename))
         pendingChanges.add(fullPath)
 
-        // Debounce
+        // Trailing debounce with max-wait: flush immediately if a sustained
+        // edit stream has kept deferring the timer past the cap
+        const now = Date.now()
+        if (firstPendingAt === null) firstPendingAt = now
+        if (now - firstPendingAt >= DEBOUNCE_MAX_WAIT_MS) {
+          void flushChanges()
+          return
+        }
         if (debounceTimer) clearTimeout(debounceTimer)
-        debounceTimer = setTimeout(flushChanges, config.debounce)
+        debounceTimer = setTimeout(() => {
+          void flushChanges()
+        }, config.debounce)
       })
 
       watchers.push(fsWatcher)

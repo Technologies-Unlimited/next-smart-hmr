@@ -1,0 +1,121 @@
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
+import { setupVisibilityRefresh } from '../src/client/visibility-refresh'
+
+/**
+ * Pins the visibility catch-up fix: the catch-up refresh must fire ONLY when
+ * a RELEVANT update was suppressed (state.pendingRelevant), never merely
+ * because suppressedCount > 0. Under multi-agent churn every tab always has
+ * suppressedCount > 0, so the old condition refreshed every tab on every
+ * focus — the exact "tabs are not stable" complaint.
+ */
+
+interface FakeDocument {
+  visibilityState: 'visible' | 'hidden'
+  listeners: Array<() => void>
+  addEventListener: (type: string, listener: () => void) => void
+  removeEventListener: (type: string, listener: () => void) => void
+  fireVisibilityChange: () => void
+}
+
+let fakeDocument: FakeDocument
+let originalDocument: unknown
+let originalWindow: unknown
+
+beforeEach(() => {
+  originalDocument = (globalThis as any).document
+  originalWindow = (globalThis as any).window
+
+  fakeDocument = {
+    visibilityState: 'visible',
+    listeners: [],
+    addEventListener(type, listener) {
+      if (type === 'visibilitychange') this.listeners.push(listener)
+    },
+    removeEventListener() {},
+    fireVisibilityChange() {
+      for (const listener of [...this.listeners]) listener()
+    },
+  }
+  ;(globalThis as any).document = fakeDocument
+  ;(globalThis as any).window = {}
+})
+
+afterEach(() => {
+  ;(globalThis as any).document = originalDocument
+  ;(globalThis as any).window = originalWindow
+})
+
+async function settleCatchUpTimer(): Promise<void> {
+  // The catch-up defers 300ms before refreshing
+  await new Promise(resolvePromise => setTimeout(resolvePromise, 350))
+}
+
+describe('visibility catch-up refresh', () => {
+  test('does NOT refresh when only irrelevant updates were suppressed', async () => {
+    ;(globalThis as any).window.__SMART_HMR_STATE__ = {
+      suppressedCount: 42,
+      pendingRelevant: false,
+      debug: false,
+    }
+    let refreshCount = 0
+    const cleanup = setupVisibilityRefresh(() => {
+      refreshCount++
+    })
+
+    fakeDocument.visibilityState = 'visible'
+    fakeDocument.fireVisibilityChange()
+    await settleCatchUpTimer()
+
+    expect(refreshCount).toBe(0)
+    cleanup()
+  })
+
+  test('refreshes once when a relevant update was suppressed, then clears the flag', async () => {
+    const state = {
+      suppressedCount: 3,
+      pendingRelevant: true,
+      debug: false,
+    }
+    ;(globalThis as any).window.__SMART_HMR_STATE__ = state
+    let refreshCount = 0
+    const cleanup = setupVisibilityRefresh(() => {
+      refreshCount++
+    })
+
+    fakeDocument.visibilityState = 'visible'
+    fakeDocument.fireVisibilityChange()
+    await settleCatchUpTimer()
+
+    expect(refreshCount).toBe(1)
+    expect(state.pendingRelevant).toBe(false)
+
+    // A second focus with no new relevant suppression must not refresh again
+    fakeDocument.fireVisibilityChange()
+    await settleCatchUpTimer()
+    expect(refreshCount).toBe(1)
+
+    cleanup()
+  })
+
+  test('does not refresh if the tab is hidden again before the settle delay', async () => {
+    ;(globalThis as any).window.__SMART_HMR_STATE__ = {
+      suppressedCount: 1,
+      pendingRelevant: true,
+      debug: false,
+    }
+    let refreshCount = 0
+    const cleanup = setupVisibilityRefresh(() => {
+      refreshCount++
+    })
+
+    fakeDocument.visibilityState = 'visible'
+    fakeDocument.fireVisibilityChange()
+    // Hide again immediately — the pending catch-up must be cancelled
+    fakeDocument.visibilityState = 'hidden'
+    fakeDocument.fireVisibilityChange()
+    await settleCatchUpTimer()
+
+    expect(refreshCount).toBe(0)
+    cleanup()
+  })
+})

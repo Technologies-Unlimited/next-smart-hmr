@@ -81,6 +81,23 @@ function stripJsonComments(source: string): string {
 const EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx']
 const INDEX_FILES = EXTENSIONS.map(ext => `index${ext}`)
 
+/**
+ * Resolves './x' / '../x' against an already-normalized base directory,
+ * working for both posix ('/project/…') and Windows ('c:/…') shapes.
+ */
+function resolveRelativeSpecifier(baseDir: string, specifier: string): string {
+  const parts = baseDir.split('/')
+  for (const segment of specifier.split('/')) {
+    if (segment === '' || segment === '.') continue
+    if (segment === '..') {
+      if (parts.length > 1) parts.pop()
+    } else {
+      parts.push(segment)
+    }
+  }
+  return parts.join('/')
+}
+
 export interface ResolverConfig {
   rootDir: string
   pathAliases: Record<string, string>
@@ -150,10 +167,13 @@ export function resolveImport(
     }
   }
 
-  // 2. Relative imports (use posix.resolve to avoid Windows drive-letter issues)
+  // 2. Relative imports. NOTE: posix.resolve() must not be used here — a
+  // normalized Windows path ('c:/…') has no leading '/', so posix.resolve
+  // treats it as RELATIVE and prepends process.cwd(), silently breaking
+  // every './' and '../' edge on Windows. Resolve segments manually instead.
   if (!basePath && (specifier.startsWith('./') || specifier.startsWith('../'))) {
     const importerDir = posix.dirname(normalizePath(importerPath))
-    basePath = posix.resolve(importerDir, specifier)
+    basePath = resolveRelativeSpecifier(importerDir, specifier)
   }
 
   if (!basePath) return null

@@ -31,6 +31,36 @@ const TYPE_IMPORT_RE =
 // Directive detection: 'use client' or 'use server'
 const DIRECTIVE_RE = /^['"]use (client|server)['"]/
 
+// Matches CSS @import statements:
+//   @import './base.css';
+//   @import url('./base.css');
+const CSS_IMPORT_RE = /@import\s+(?:url\(\s*)?['"]([^'"]+)['"]/g
+
+/** Stable content hash used to detect mtime-only bumps (e.g. codegen utimesSync). */
+export function hashContent(content: string): string {
+  return Bun.hash(content).toString(36)
+}
+
+function isCssPath(filePath: string): boolean {
+  return filePath.endsWith('.css')
+}
+
+/** Parses @import specifiers from a CSS source file. */
+function parseCssImports(source: string): ParsedImport[] {
+  const imports: ParsedImport[] = []
+  const seen = new Set<string>()
+  CSS_IMPORT_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = CSS_IMPORT_RE.exec(source)) !== null) {
+    const specifier = match[1]
+    if (!seen.has(specifier)) {
+      seen.add(specifier)
+      imports.push({ specifier, isDynamic: false, isTypeOnly: false })
+    }
+  }
+  return imports
+}
+
 /**
  * Parses all import specifiers from a TypeScript/JavaScript source file.
  */
@@ -131,11 +161,12 @@ export async function scanFiles(
   const files = new Map<string, ScannedFile>()
   const filePaths: string[] = []
 
-  // Discover files
+  // Discover files (css included so stylesheet edits trace to their importers
+  // instead of falling out of the graph)
   for (const pattern of includePatterns) {
     const fullPattern = pattern.endsWith('/**')
-      ? `${pattern}/*.{ts,tsx,js,jsx}`
-      : `${pattern}.{ts,tsx,js,jsx}`
+      ? `${pattern}/*.{ts,tsx,js,jsx,css}`
+      : `${pattern}.{ts,tsx,js,jsx,css}`
     const glob = new Glob(fullPattern)
     for await (const path of glob.scan({ cwd: rootDir, absolute: true })) {
       // Check exclusions
@@ -166,7 +197,9 @@ export async function scanFiles(
         file.text(),
         stat(normalizedPath),
       ])
-      const { imports: rawImports, boundary } = parseImports(content)
+      const { imports: rawImports, boundary } = isCssPath(normalizedPath)
+        ? { imports: parseCssImports(content), boundary: null }
+        : parseImports(content)
 
       // Filter to only local imports
       const localImports = rawImports.filter(imp => isLocalImport(imp.specifier))
@@ -176,6 +209,7 @@ export async function scanFiles(
         imports: localImports,
         boundary,
         mtimeMs: fileStat.mtimeMs,
+        contentHash: hashContent(content),
       }
       return [normalizedPath, scanned] as const
     })
@@ -199,7 +233,9 @@ export async function rescanFile(filePath: string): Promise<ScannedFile | null> 
       file.text(),
       stat(normalizedPath),
     ])
-    const { imports: rawImports, boundary } = parseImports(content)
+    const { imports: rawImports, boundary } = isCssPath(normalizedPath)
+      ? { imports: parseCssImports(content), boundary: null }
+      : parseImports(content)
     const localImports = rawImports.filter(imp => isLocalImport(imp.specifier))
 
     return {
@@ -207,6 +243,7 @@ export async function rescanFile(filePath: string): Promise<ScannedFile | null> 
       imports: localImports,
       boundary,
       mtimeMs: fileStat.mtimeMs,
+      contentHash: hashContent(content),
     }
   } catch {
     return null

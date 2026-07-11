@@ -278,9 +278,12 @@ describe('DependencyGraph', () => {
     const graph = new DependencyGraph(config)
     graph.build(files, routes)
 
-    // Initially, new-util doesn't affect any route
+    // Initially, new-util doesn't affect any route. It is a KNOWN file with
+    // zero importers, so it provably affects nothing — the old '*' fallback
+    // here made every orphan-file edit refresh every tab.
     let result = graph.getAffectedRoutes(['/project/src/lib/new-util.ts'])
-    expect(result.routes).toEqual(['*']) // fallback since no route found
+    expect(result.routes).toEqual([])
+    expect(result.untraced).toEqual([])
 
     // Now auth.ts starts importing new-util
     graph.updateFile(

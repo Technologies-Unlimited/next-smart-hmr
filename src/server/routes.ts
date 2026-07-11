@@ -1,4 +1,5 @@
 import { Glob } from 'bun'
+import { existsSync } from 'node:fs'
 import { dirname, basename, resolve } from 'node:path'
 import type { RouteEntry } from '../shared/types.js'
 import { normalizePath } from './resolver.js'
@@ -48,7 +49,7 @@ const ROUTE_GROUP_RE = /\([^)]+\)\//g
  *   "(public-booking)/admin/page.tsx" → "/admin"
  *   "dashboard/[companyId]/page.tsx" → "/dashboard/[companyId]"
  */
-function pathToRouteId(relativePath: string): string {
+export function pathToRouteId(relativePath: string): string {
   // Remove the filename
   let dir = normalizePath(dirname(relativePath))
 
@@ -191,6 +192,49 @@ async function findColocatedFiles(
   }
 
   return colocated
+}
+
+/**
+ * Derives a RouteEntry for a route/API entry file created AFTER the initial
+ * build — the route is fully determined by the file's path, no graph needed.
+ * Ancestor layouts are discovered against the live filesystem.
+ * Returns null when the file is not a page/route entry under the app dir.
+ */
+export function deriveRouteEntry(
+  appDir: string,
+  filePath: string
+): RouteEntry | null {
+  const normalizedAppDir = normalizePath(appDir)
+  const normalizedPath = normalizePath(filePath)
+  if (!normalizedPath.startsWith(normalizedAppDir + '/')) return null
+
+  const fileName = basename(normalizedPath)
+  const isPage = ROUTE_ENTRY_FILES.has(fileName)
+  const isApi = API_ENTRY_FILES.has(fileName)
+  if (!isPage && !isApi) return null
+
+  const relativePath = normalizedPath.slice(normalizedAppDir.length + 1)
+  const routeId = pathToRouteId(relativePath)
+
+  // Walk ancestor directories for layout files (filesystem probe — adds are rare)
+  const layouts: string[] = []
+  let current = normalizePath(dirname(normalizedPath))
+  while (current.startsWith(normalizedAppDir)) {
+    for (const layoutName of LAYOUT_FILES) {
+      const candidate = current + '/' + layoutName
+      if (existsSync(candidate)) layouts.push(candidate)
+    }
+    if (current === normalizedAppDir) break
+    current = normalizePath(dirname(current))
+  }
+
+  return {
+    routeId,
+    entryFile: normalizedPath,
+    colocatedFiles: [],
+    layouts,
+    routeType: isPage ? 'page' : 'api',
+  }
 }
 
 /**

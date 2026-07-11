@@ -86,3 +86,39 @@ describe('resolveImport', () => {
     expect(result).toBe('/project/src/lib/util.ts')
   })
 })
+
+describe('resolveImport — Windows drive-letter paths (regression)', () => {
+  // posix.resolve('c:/proj/…', './x') treated the base as RELATIVE and
+  // prepended process.cwd(), silently breaking every './'/'../' edge on
+  // Windows. Live symptom (2026-07-11): files imported only relatively
+  // (e.g. workspace-adapters/*/demoAdapter.tsx via './demoAdapter') were
+  // orphans in the graph and every edit to them broadcast '*'.
+  const windowsConfig = {
+    rootDir: 'c:/proj',
+    pathAliases: { '@/': 'c:/proj/src/' },
+    knownFiles: new Set([
+      'c:/proj/src/app/alpha/page.tsx',
+      'c:/proj/src/app/alpha/alpha.css',
+      'c:/proj/src/app/alpha/client.tsx',
+      'c:/proj/src/lib/shared.ts',
+    ]),
+  }
+
+  test('./sibling with extension resolves on c:/ paths', () => {
+    expect(
+      resolveImport('./alpha.css', 'c:/proj/src/app/alpha/page.tsx', windowsConfig)
+    ).toBe('c:/proj/src/app/alpha/alpha.css')
+  })
+
+  test('./sibling without extension resolves on c:/ paths', () => {
+    expect(
+      resolveImport('./client', 'c:/proj/src/app/alpha/page.tsx', windowsConfig)
+    ).toBe('c:/proj/src/app/alpha/client.tsx')
+  })
+
+  test('../ traversal resolves on c:/ paths', () => {
+    expect(
+      resolveImport('../../lib/shared', 'c:/proj/src/app/alpha/page.tsx', windowsConfig)
+    ).toBe('c:/proj/src/lib/shared.ts')
+  })
+})
