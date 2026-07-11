@@ -9,9 +9,13 @@ describe('bootstrap script', () => {
     expect(script).toEndWith('})();')
   })
 
-  test('embeds the correct port', () => {
+  test('embeds the correct port on the explicit loopback IP', () => {
+    // 127.0.0.1, not localhost: the hardened server binds 127.0.0.1 only,
+    // and a browser resolving localhost to ::1 would silently fail to
+    // connect (graceful degradation, but filtering off) — dialing the IP
+    // guarantees the client and server agree.
     const script = getBootstrapScript({ port: 9999 })
-    expect(script).toContain('ws://localhost:9999')
+    expect(script).toContain('ws://127.0.0.1:9999')
   })
 
   test('respects debug flag', () => {

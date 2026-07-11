@@ -340,7 +340,7 @@ export function getBootstrapScript(options: {
 
   function connectToWatcher() {
     try {
-      watcherWs = new OriginalWebSocket("ws://localhost:${port}");
+      watcherWs = new OriginalWebSocket("ws://127.0.0.1:${port}");
 
       watcherWs.onopen = function() {
         state.enabled = true;

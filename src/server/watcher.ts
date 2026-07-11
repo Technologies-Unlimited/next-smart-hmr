@@ -324,6 +324,9 @@ export async function startWatcher(
         const glob = new Glob(fullPattern)
         for await (const path of glob.scan({ cwd: normalizedRoot, absolute: true })) {
           const normalizedPath = normalizePath(path)
+          // Apply the SAME exclusions as the scanner — without this the
+          // sweep imported every excluded test file into the graph
+          if (isExcluded(normalizedPath.slice(normalizedRoot.length + 1))) continue
           seen.add(normalizedPath)
           const knownMtime = known.get(normalizedPath)
           if (knownMtime === undefined) {
