@@ -50,6 +50,8 @@ async function startAndConnect(): Promise<void> {
     socket!.onopen = () => resolvePromise()
     socket!.onerror = () => rejectPromise(new Error('watcher ws connect failed'))
   })
+  // Windows recursive fs.watch needs a beat to arm after startWatcher returns
+  await wait(300)
 }
 
 beforeEach(async () => {
@@ -75,7 +77,7 @@ describe('watcher end-to-end (real fs events)', () => {
   test('editing an existing page broadcasts its route', async () => {
     await startAndConnect()
     writeProjectFile('src/app/alpha/page.tsx', `export default function A2() { return null }\n`)
-    await wait(700)
+    await wait(900)
 
     expect(broadcasts.length).toBeGreaterThanOrEqual(1)
     expect(broadcasts.at(-1)!.affectedRoutes).toEqual(['/alpha'])
@@ -88,12 +90,12 @@ describe('watcher end-to-end (real fs events)', () => {
     // silent staleness for every agent-created file).
     await startAndConnect()
     const created = writeProjectFile('src/lib/created-later.ts', `export const c = 1\n`)
-    await wait(700)
+    await wait(900)
     const afterCreate = broadcasts.length
     expect(afterCreate).toBeGreaterThanOrEqual(1)
 
     writeProjectFile('src/lib/created-later.ts', `export const c = 2\n`)
-    await wait(700)
+    await wait(900)
     expect(broadcasts.length).toBeGreaterThan(afterCreate)
   })
 
@@ -135,7 +137,7 @@ describe('watcher end-to-end (real fs events)', () => {
     // graph.
     await startAndConnect()
     writeProjectFile('src/foo.test.ts', `export const t = 1\n`)
-    await wait(700)
+    await wait(900)
 
     expect(broadcasts.length).toBe(0)
   })
@@ -151,7 +153,7 @@ describe('watcher end-to-end (real fs events)', () => {
     mkdirSync(join(projectDir, 'src/lib'), { recursive: true })
     writeFileSync(ephemeral, `export const e = 1\n`)
     rmSync(ephemeral)
-    await wait(700)
+    await wait(900)
 
     const recent = await fetch(`http://localhost:${watcherPort}/recent`).then(r => r.json()) as Array<{ untraced: string[] }>
     const allUntraced = recent.flatMap(entry => entry.untraced)
