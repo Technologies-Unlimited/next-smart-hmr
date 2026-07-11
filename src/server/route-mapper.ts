@@ -4,11 +4,12 @@ import type {
   SmartHMRConfig,
   AffectedRoutesResult,
   GraphStats,
+  ProcessChangesResult,
   ScannedFile,
 } from '../shared/types.js'
 import { scanFiles, rescanFile, getFilePathSet } from './scanner.js'
 import { loadPathAliases, type ResolverConfig } from './resolver.js'
-import { discoverRoutes } from './routes.js'
+import { discoverRoutes, deriveRouteEntry } from './routes.js'
 import { DependencyGraph } from './dependency-graph.js'
 
 /**
@@ -105,6 +106,125 @@ export class RouteMapper {
   }
 
   /**
+   * Processes a debounced batch of filesystem change events end-to-end and
+   * returns what to broadcast. This is the ONE entry point the watcher uses.
+   *
+   * Semantics (each was a live '*'-storm vector before):
+   *  - content-unchanged files (mtime-only bumps, e.g. codegen utimesSync)
+   *    are skipped entirely;
+   *  - deleted files map to their FORMER importers' routes (captured before
+   *    the graph forgets them);
+   *  - new files join the graph, and new page/route entries register their
+   *    route immediately (derived from the file path);
+   *  - only files the graph knows NOTHING about escalate to the
+   *    conservative '*' fallback.
+   */
+  async processChanges(changedFiles: string[]): Promise<ProcessChangesResult> {
+    const skipped: string[] = []
+    const untraced: string[] = []
+    const affectedIds = new Set<string>()
+    const reasons = new Map<string, string[]>()
+    const overridePatterns = new Set<string>()
+    let realChanges = 0
+
+    for (const file of changedFiles) {
+      const normalizedPath = normalizePath(file)
+
+      // Config overrides win outright for their files
+      const override = this.overrideFor(normalizedPath)
+      if (override) {
+        realChanges++
+        for (const pattern of override) overridePatterns.add(pattern)
+        continue
+      }
+
+      const previous = this.scannedFiles.get(normalizedPath)
+      const rescan = await rescanFile(normalizedPath)
+
+      // mtime-only bump — content identical, nothing really changed
+      if (rescan && previous && previous.contentHash === rescan.contentHash) {
+        skipped.push(normalizedPath)
+        continue
+      }
+
+      realChanges++
+
+      if (!rescan) {
+        if (!previous) {
+          // Never scanned AND unreadable now — genuinely unknown
+          untraced.push(normalizedPath)
+          continue
+        }
+        // Deletion: capture the blast radius BEFORE the graph forgets the file
+        const pre = this.graph.getAffectedRouteIds([normalizedPath])
+        for (const id of pre.ids) {
+          affectedIds.add(id)
+          addReasonTo(reasons, id, `imported deleted file ${normalizedPath}`)
+        }
+        this.scannedFiles.delete(normalizedPath)
+        this.resolverConfig.knownFiles = getFilePathSet(this.scannedFiles)
+        this.graph.updateKnownFiles(this.resolverConfig.knownFiles)
+        this.graph.removeFile(normalizedPath)
+        continue
+      }
+
+      const isNewFile = !previous
+      this.scannedFiles.set(normalizedPath, rescan)
+      this.resolverConfig.knownFiles = getFilePathSet(this.scannedFiles)
+      this.graph.updateKnownFiles(this.resolverConfig.knownFiles)
+      this.graph.updateFile(normalizedPath, rescan)
+
+      if (isNewFile) {
+        // A new page/route entry's route is derivable from its path alone
+        const derived = deriveRouteEntry(this.appDir, normalizedPath)
+        if (derived) {
+          this.graph.registerRoute(derived)
+        }
+      }
+
+      const result = this.graph.getAffectedRouteIds([normalizedPath])
+      for (const id of result.ids) {
+        affectedIds.add(id)
+        for (const reason of result.reasons.get(id) ?? []) {
+          addReasonTo(reasons, id, reason)
+        }
+      }
+      for (const unknownFile of result.untraced) {
+        untraced.push(unknownFile)
+      }
+    }
+
+    // Assemble patterns; conservative '*' ONLY for genuinely unknown files
+    let routes: string[]
+    if (untraced.length > 0) {
+      routes = ['*']
+    } else {
+      const patterns = new Set(this.graph.patternsFor(affectedIds))
+      for (const pattern of overridePatterns) patterns.add(pattern)
+      routes = [...patterns]
+    }
+
+    return {
+      routes,
+      reasons,
+      untraced,
+      skipped,
+      broadcast: realChanges > 0,
+    }
+  }
+
+  /** Returns the configured override routes for a file, if any. */
+  private overrideFor(normalizedPath: string): string[] | null {
+    const relativePath = normalizedPath.startsWith(this.rootDir)
+      ? normalizedPath.slice(this.rootDir.length + 1)
+      : normalizedPath
+    for (const [pattern, routes] of Object.entries(this.config.routeOverrides)) {
+      if (matchesGlob(relativePath, pattern)) return routes
+    }
+    return null
+  }
+
+  /**
    * Handles a file change event. Re-scans the file and updates the graph.
    */
   async handleFileChange(filePath: string): Promise<void> {
@@ -144,6 +264,19 @@ export class RouteMapper {
   getStats(): GraphStats {
     return this.graph.getStats()
   }
+}
+
+function addReasonTo(
+  reasons: Map<string, string[]>,
+  routeId: string,
+  reason: string
+): void {
+  let list = reasons.get(routeId)
+  if (!list) {
+    list = []
+    reasons.set(routeId, list)
+  }
+  if (!list.includes(reason)) list.push(reason)
 }
 
 /**
