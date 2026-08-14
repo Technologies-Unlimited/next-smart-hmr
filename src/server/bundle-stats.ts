@@ -1,6 +1,6 @@
 /**
- * bundle-stats.ts — surface Next 16's per-route "First Load JS" table in
- * webpack mode.
+ * bundle-stats.ts — surface Next 16's per-route "First Load JS" table for
+ * BOTH bundlers (webpack manifests AND Turbopack manifests).
  *
  * Why this exists (the hack):
  * Next 16 moved per-route bundle sizes OUT of `printTreeView` and INTO a new
@@ -15,21 +15,31 @@
  *
  * That function reads each route's client JS from the RSC client-reference
  * manifest's `entryJSFiles` field — which ONLY exists in Turbopack output. In
- * webpack output the same manifest has `clientModules` instead. So:
- *   - webpack builds print a route tree with NO sizes, and
- *   - even unlocking the gate would yield empty app-route stats.
- *
- * A symlinked workspace dep (e.g. goobs-frontend) forces webpack via
- * next-smart-runner, so ThothOS never sees sizes. This module reconstructs the
- * exact same "First Load JS" number from the artifacts webpack DOES write:
+ * webpack output the same manifest has `clientModules` instead. This module
+ * reconstructs the same "First Load JS" number from whichever shape the build
+ * wrote:
  *
  *   build-manifest.json        -> rootMainFiles  (shared JS every route loads)
  *   app-path-routes-manifest   -> "<appPath>/page" -> route
  *   server/app/<appPath>_client-reference-manifest.js
- *                              -> clientModules[*].chunks  (the route's client JS)
+ *       -> entryJSFiles[segment][]   (Turbopack; PREFERRED — this is the exact
+ *          input Next's own writeRouteBundleStats unions across segments)
+ *       -> clientModules[*].chunks   (webpack fallback; non-async only)
  *
  *   FirstLoadJS(route) = Σ size( unique .js in
- *       ( non-async clientModules chunks  ∪  rootMainFiles ) )
+ *       ( per-route chunks  ∪  rootMainFiles ) )
+ *
+ * ⚠️ Chunk-path shapes differ per source (T14 incident, 2026-08-14 — the
+ * webpack-era code statSync'd Turbopack paths verbatim, every chunk resolved
+ * to size 0, and all 143 ThothOS routes "measured" exactly the rootMainFiles
+ * sum — a fabricated, variance-free table):
+ *   - rootMainFiles / entryJSFiles are distDir-relative (`static/chunks/x.js`)
+ *   - Turbopack clientModules chunks are PUBLIC paths (`/_next/static/chunks/x.js`)
+ *     — the `/_next/` prefix must be stripped before joining with distDir.
+ * Paths are normalized BEFORE the union so the same chunk never counts twice,
+ * and a variance red-flag (see COLLAPSE_ROUTE_THRESHOLD) makes the instrument
+ * announce — on stderr and in the mirrored JSON — when it cannot produce
+ * per-route variance, instead of quietly emitting uniform rows.
  *
  * Chunk paths inside the RSC manifest are URL-encoded (`%5B` for `[`); on disk
  * they are literal, so each is `decodeURIComponent`'d before `statSync`. Sizes
@@ -58,6 +68,9 @@ interface ClientModule {
 
 interface RscManifestEntry {
   clientModules?: Record<string, ClientModule>
+  /** Turbopack only: per-segment entry JS files, distDir-relative. The exact
+   * field Next's own writeRouteBundleStats reads. */
+  entryJSFiles?: Record<string, string[]>
 }
 
 interface RouteBundleRow {
@@ -66,13 +79,45 @@ interface RouteBundleRow {
   chunkCount: number
 }
 
+/** If ≥ this many routes all report ONE identical First Load JS size, the
+ * instrument has collapsed (no per-route chunk resolved) — red-flag it. */
+export const COLLAPSE_ROUTE_THRESHOLD = 100
+
+/** Normalize a manifest chunk path to be distDir-relative. Turbopack
+ * clientModules chunks carry the PUBLIC `/_next/` prefix
+ * (`/_next/static/chunks/x.js`), which does not exist under distDir on disk —
+ * statSync'ing it verbatim yields size 0 for every chunk (the T14 collapse). */
+function toDistRelativeChunkPath(chunkPath: string): string {
+  if (chunkPath.startsWith('/_next/')) return chunkPath.slice('/_next/'.length)
+  return chunkPath
+}
+
 /** Keep only the `.js` file paths from a clientModule `chunks` array (it
- * interleaves chunk ids and file paths). */
+ * interleaves chunk ids and file paths), normalized to distDir-relative. */
 function jsChunkPaths(chunks: unknown[] | undefined): string[] {
   if (!Array.isArray(chunks)) return []
   const out: string[] = []
   for (const chunk of chunks) {
-    if (typeof chunk === 'string' && chunk.endsWith('.js')) out.push(chunk)
+    if (typeof chunk === 'string' && chunk.endsWith('.js')) {
+      out.push(toDistRelativeChunkPath(chunk))
+    }
+  }
+  return out
+}
+
+/** Turbopack path: union `.js` files across ALL segments (page, layout, error,
+ * …) exactly like Next's native writeRouteBundleStats, normalized. Returns []
+ * when the manifest carries no usable entryJSFiles (webpack output). */
+function entryJsFilePaths(entryJSFiles: Record<string, string[]> | undefined): string[] {
+  if (!entryJSFiles || typeof entryJSFiles !== 'object') return []
+  const out: string[] = []
+  for (const files of Object.values(entryJSFiles)) {
+    if (!Array.isArray(files)) continue
+    for (const file of files) {
+      if (typeof file === 'string' && file.endsWith('.js')) {
+        out.push(toDistRelativeChunkPath(file))
+      }
+    }
   }
   return out
 }
@@ -105,7 +150,8 @@ function sumChunkSizes(
 function loadRscEntry(
   projectRequire: ProjectRequire,
   manifestFile: string,
-  appPath: string
+  appPath: string,
+  route?: string
 ): RscManifestEntry | undefined {
   try {
     const globals = globalThis as { __RSC_MANIFEST?: Record<string, RscManifestEntry> }
@@ -114,7 +160,8 @@ function loadRscEntry(
     projectRequire(manifestFile)
     const manifest = globals.__RSC_MANIFEST
     globals.__RSC_MANIFEST = previous
-    return manifest?.[appPath]
+    // Native readEntryJSFiles keys by appPath first, then the normalized route.
+    return manifest?.[appPath] ?? (route !== undefined ? manifest?.[route] : undefined)
   } catch {
     return undefined
   }
@@ -143,13 +190,21 @@ function collectAppRoutes(
     const manifestFile = join(distDir, 'server', 'app', `${appPath}_client-reference-manifest.js`)
     if (!existsSync(manifestFile)) continue
 
-    const entry = loadRscEntry(projectRequire, manifestFile, appPath)
+    const entry = loadRscEntry(projectRequire, manifestFile, appPath, route)
     if (!entry) continue
 
     const firstLoad = new Set<string>(rootMainJs)
-    for (const clientModule of Object.values(entry.clientModules ?? {})) {
-      if (clientModule?.async === true) continue
-      for (const chunk of jsChunkPaths(clientModule?.chunks)) firstLoad.add(chunk)
+    // PREFER entryJSFiles (Turbopack) — the exact per-segment union Next's own
+    // writeRouteBundleStats sums. Fall back to clientModules (webpack) only
+    // when the manifest carries no usable entryJSFiles.
+    const entryJs = entryJsFilePaths(entry.entryJSFiles)
+    if (entryJs.length > 0) {
+      for (const chunk of entryJs) firstLoad.add(chunk)
+    } else {
+      for (const clientModule of Object.values(entry.clientModules ?? {})) {
+        if (clientModule?.async === true) continue
+        for (const chunk of jsChunkPaths(clientModule?.chunks)) firstLoad.add(chunk)
+      }
     }
 
     rows.push({
@@ -230,6 +285,45 @@ function median(sortedDesc: number[]): number {
 }
 
 /**
+ * Variance red-flag: an instrument that cannot produce per-route variance must
+ * SAY so, never quietly emit uniform rows. If ≥ COLLAPSE_ROUTE_THRESHOLD
+ * routes all share ONE identical size, every per-route chunk lookup almost
+ * certainly failed (size 0) and each row degenerated to the shared-baseline
+ * sum — the exact T14 fabrication this guard exists to name. Returns the
+ * warning text, or undefined when the measurement shows variance.
+ */
+export function detectSizeCollapse(
+  rows: readonly RouteBundleRow[],
+  sharedBaselineBytes: number
+): string | undefined {
+  const frequency = new Map<number, number>()
+  for (const row of rows) {
+    frequency.set(
+      row.firstLoadUncompressedJsBytes,
+      (frequency.get(row.firstLoadUncompressedJsBytes) ?? 0) + 1
+    )
+  }
+  let collapsedSize = 0
+  let collapsedCount = 0
+  for (const [size, count] of frequency) {
+    if (count > collapsedCount) {
+      collapsedSize = size
+      collapsedCount = count
+    }
+  }
+  if (collapsedCount < COLLAPSE_ROUTE_THRESHOLD) return undefined
+  const baselineNote =
+    collapsedSize === sharedBaselineBytes
+      ? ' — exactly the shared rootMainFiles baseline, i.e. every per-route chunk resolved to size 0 (chunk paths did not resolve under distDir)'
+      : ''
+  return (
+    `MEASUREMENT COLLAPSE: ${collapsedCount} of ${rows.length} routes report the identical ` +
+    `First Load JS size (${collapsedSize} bytes${baselineNote}). ` +
+    `The instrument produced no per-route variance — treat these rows as instrument failure, not measurement.`
+  )
+}
+
+/**
  * Compute and print the per-route First Load JS table for a finished build.
  * Also mirrors Next's `<distDir>/diagnostics/route-bundle-stats.json` so other
  * tooling can read the same data.
@@ -278,7 +372,7 @@ export async function printBundleStats(projectDir: string, distOverride?: string
   const padLeft = (text: string, width: number) => text.padStart(width)
 
   console.log('')
-  console.log('Route First Load JS (uncompressed, reconstructed from webpack output)')
+  console.log('Route First Load JS (uncompressed, reconstructed from the build manifests)')
   console.log('')
   console.log(`  ${pad('Route', routeWidth)}   ${padLeft('First Load JS', sizeWidth)}`)
   console.log(`  ${'-'.repeat(routeWidth)}   ${'-'.repeat(sizeWidth)}`)
@@ -297,17 +391,30 @@ export async function printBundleStats(projectDir: string, distOverride?: string
     `  ${rows.length} routes · min ${formatBytes(sizes[sizes.length - 1]!)} · median ${formatBytes(median(sizes))} · max ${formatBytes(sizes[0]!)}`
   )
 
-  // Mirror Next's diagnostics artifact for downstream tooling.
+  const collapseWarning = detectSizeCollapse(rows, sharedBytes)
+  if (collapseWarning) {
+    console.error(`[smart-hmr] WARNING: ${collapseWarning}`)
+  }
+
+  // Mirror Next's diagnostics artifact for downstream tooling. Shape:
+  // `{ warning?, routes: [...] }` — consumers accepting the native bare array
+  // also accept this (perf-budget-audit normalizeBundleStats handles both).
+  // Each row carries firstLoadUncompressedJsBytes (Next's native field name)
+  // AND firstLoadJs (the oracle-side alias) so no reader mis-parses.
   try {
     const diagnosticsDir = join(distDir, 'diagnostics')
     mkdirSync(diagnosticsDir, { recursive: true })
     writeFileSync(
       join(diagnosticsDir, 'route-bundle-stats.json'),
       JSON.stringify(
-        rows.map(r => ({
-          route: r.route,
-          firstLoadUncompressedJsBytes: r.firstLoadUncompressedJsBytes,
-        })),
+        {
+          ...(collapseWarning ? { warning: collapseWarning } : {}),
+          routes: rows.map(r => ({
+            route: r.route,
+            firstLoadUncompressedJsBytes: r.firstLoadUncompressedJsBytes,
+            firstLoadJs: r.firstLoadUncompressedJsBytes,
+          })),
+        },
         null,
         2
       )
