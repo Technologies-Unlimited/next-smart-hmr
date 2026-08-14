@@ -86,9 +86,15 @@ export const COLLAPSE_ROUTE_THRESHOLD = 100
 /** Normalize a manifest chunk path to be distDir-relative. Turbopack
  * clientModules chunks carry the PUBLIC `/_next/` prefix
  * (`/_next/static/chunks/x.js`), which does not exist under distDir on disk —
- * statSync'ing it verbatim yields size 0 for every chunk (the T14 collapse). */
+ * statSync'ing it verbatim yields size 0 for every chunk (the T14 collapse).
+ * Anchored on the SEGMENT, not the string start: under `basePath` the public
+ * path is `/base/_next/static/...` and under `assetPrefix` it can be a full
+ * `https://cdn/_next/static/...` URL — a startsWith('/_next/') check would
+ * silently re-enter the zero-size mode for both. */
 function toDistRelativeChunkPath(chunkPath: string): string {
-  if (chunkPath.startsWith('/_next/')) return chunkPath.slice('/_next/'.length)
+  const marker = '/_next/'
+  const markerIndex = chunkPath.indexOf(marker)
+  if (markerIndex >= 0) return chunkPath.slice(markerIndex + marker.length)
   return chunkPath
 }
 

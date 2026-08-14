@@ -156,6 +156,40 @@ describe('Turbopack clientModules fallback (/_next/-prefixed chunk paths)', () =
     expect(stats.routes[0]!.firstLoadJs).toBe(stats.routes[0]!.firstLoadUncompressedJsBytes)
   })
 
+  test('basePath and assetPrefix spellings still resolve (segment-anchored strip)', async () => {
+    // Under `basePath` public chunk paths are `/base/_next/static/...`; under
+    // `assetPrefix` they can be full CDN URLs. A startsWith('/_next/') strip
+    // misses both and silently re-enters the zero-size collapse mode.
+    const projectDir = writeFixtureProject({
+      rootMainFiles: ['static/chunks/root-a.js'],
+      chunkFiles: {
+        'static/chunks/root-a.js': 1000,
+        'static/chunks/base-1.js': 300,
+        'static/chunks/cdn-1.js': 70,
+      },
+      routes: [
+        {
+          appPath: '/prefixed/page',
+          route: '/prefixed',
+          entry: {
+            clientModules: {
+              mod1: { chunks: ['/base/_next/static/chunks/base-1.js'], async: false },
+              mod2: {
+                chunks: ['https://cdn.example.com/_next/static/chunks/cdn-1.js'],
+                async: false,
+              },
+            },
+          },
+        },
+      ],
+    })
+
+    const stats = await runAndReadMirror(projectDir)
+    expect(stats.routes).toHaveLength(1)
+    // rootMain 1000 + base-1 300 + cdn-1 70 — neither prefixed chunk stats to 0.
+    expect(stats.routes[0]!.firstLoadUncompressedJsBytes).toBe(1370)
+  })
+
   test('the same chunk under /_next/ and bare spelling is counted once', async () => {
     const projectDir = writeFixtureProject({
       rootMainFiles: ['static/chunks/root-a.js'],
