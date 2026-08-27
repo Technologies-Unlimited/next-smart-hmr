@@ -31,16 +31,28 @@ export function SmartHMRClient({ port, debug }: SmartHMRProps) {
   // Set up visibility-based catch-up refresh
   useEffect(() => {
     const cleanup = setupVisibilityRefresh(() => {
-      // A suppressed serverComponentChanges also suppressed Next's
+      // Next <=16.2: a suppressed serverComponentChanges also suppressed the
       // __next_hmr_refresh_hash__ cookie advance — the dev cache key for
       // `use cache` content. Apply the newest suppressed hash before
       // refreshing, or the refresh can serve stale cached content (audit X3).
+      // Next 16.3+ SCC messages carry no hash, so this stays null there.
       const state = (window as any).__SMART_HMR_STATE__
       if (state?.lastSuppressedHash) {
         document.cookie = `__next_hmr_refresh_hash__=${state.lastSuppressedHash};path=/`
         state.lastSuppressedHash = null
       }
-      router.refresh()
+      // Prefer the router's dev-only hmrRefresh(): it is exactly what the
+      // suppressed serverComponentChanges handler would have run, and on
+      // Next 16.3+ it is ALSO the cache-bust transport (hmr-refresh-reducer)
+      // that replaced the cookie — a plain refresh() there can be served
+      // stale `use cache` content.
+      const devRouter = router as { hmrRefresh?: () => void }
+      try {
+        if (typeof devRouter.hmrRefresh === 'function') devRouter.hmrRefresh()
+        else router.refresh()
+      } catch {
+        router.refresh()
+      }
     })
 
     return cleanup

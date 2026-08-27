@@ -73,6 +73,8 @@ async function bootstrapEnvironment(options: {
   visible?: boolean
   unionWindowMs?: number
   holdMs?: number
+  /** HMR socket URL Next "connects" with — defaults to the <=16.2 spelling */
+  hmrUrl?: string
 } = {}): Promise<TestEnvironment> {
   const created: FakeWebSocketInstance[] = []
   const fakeWindow: Record<string, any> = {
@@ -115,7 +117,7 @@ async function bootstrapEnvironment(options: {
 
   // Create the Next HMR socket through the wrapped constructor
   const nextSocket: FakeWebSocketInstance = new fakeWindow.WebSocket(
-    'ws://localhost:3000/_next/webpack-hmr?id=x'
+    options.hmrUrl ?? 'ws://localhost:3000/_next/webpack-hmr?id=x'
   )
   const received: string[] = []
   ;(nextSocket as any).onmessage = (event: { data: string }) => {
@@ -166,6 +168,28 @@ describe('client interceptor — route matching', () => {
     // absorber) before final suppression — never delivered, and counted
     // once the hold expires
     expect(env.received.length).toBe(0)
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120))
+    expect(env.received.length).toBe(0)
+    expect(env.state.suppressedCount).toBe(1)
+
+    env.setPathname('/alpha')
+    env.sendHMR({ type: 'serverComponentChanges' })
+    expect(env.received.length).toBe(1)
+  })
+
+  test('the 16.3+ socket path (/_next/hmr?id=) is intercepted — filtering engages, not pass-through', async () => {
+    // Next 16.3 renamed the HMR socket path from /_next/webpack-hmr to
+    // /_next/hmr?id=<requestId>. An unrecognized path fails OPEN (every
+    // message passes) — so this asserts a non-matching SCC is SUPPRESSED,
+    // which only happens when the wrapper recognized the socket.
+    const env = await bootstrapEnvironment({
+      pathname: '/beta',
+      holdMs: 60,
+      hmrUrl: 'ws://localhost:3000/_next/hmr?id=abc123',
+    })
+    env.broadcastRoutes(['/alpha'])
+
+    env.sendHMR({ type: 'serverComponentChanges' })
     await new Promise(resolvePromise => setTimeout(resolvePromise, 120))
     expect(env.received.length).toBe(0)
     expect(env.state.suppressedCount).toBe(1)

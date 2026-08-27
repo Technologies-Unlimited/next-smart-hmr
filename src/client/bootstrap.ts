@@ -235,9 +235,12 @@ export function getBootstrapScript(options: {
     state.suppressedCount++;
     if (relevant) state.pendingRelevant = true;
     if (msg && msg.type === "serverComponentChanges" && msg.hash) {
-      // Next's SCC handler advances the __next_hmr_refresh_hash__ cookie —
-      // record the newest suppressed hash so the catch-up can advance it
-      // before refreshing (otherwise dev 'use cache' keys stay stale)
+      // Next <=16.2 only: its SCC handler advances the
+      // __next_hmr_refresh_hash__ cookie — record the newest suppressed hash
+      // so the catch-up can advance it before refreshing (otherwise dev
+      // 'use cache' keys stay stale). Next 16.3+ SCC messages carry NO hash
+      // (the cache-bust moved into the router's hmrRefresh action), so this
+      // branch never engages there and the catch-up uses hmrRefresh instead.
       state.lastSuppressedHash = String(msg.hash);
     }
     log("Suppressed (" + reason + "), total:", state.suppressedCount,
@@ -253,9 +256,13 @@ export function getBootstrapScript(options: {
       ? new OriginalWebSocket(url, protocols)
       : new OriginalWebSocket(url);
 
-    // Detect if this is the Next.js HMR WebSocket
+    // Detect if this is the Next.js HMR WebSocket.
+    // Next <=16.2 connects to /_next/webpack-hmr (one path shared by webpack
+    // AND Turbopack); Next 16.3+ connects to /_next/hmr?id=<requestId>.
     var urlStr = typeof url === "string" ? url : url.toString();
-    var isHMR = urlStr.indexOf("/_next/webpack-hmr") !== -1;
+    var isHMR = urlStr.indexOf("/_next/webpack-hmr") !== -1 ||
+      urlStr.indexOf("/_next/hmr?") !== -1 ||
+      urlStr.lastIndexOf("/_next/hmr") === urlStr.length - 10;
 
     if (!isHMR) return ws;
 

@@ -6,9 +6,9 @@ import { getBootstrapScript } from '../src/client/bootstrap'
 /**
  * PROTOCOL CONTRACT — the drift canary.
  *
- * The interceptor is coupled to an UNDOCUMENTED Next.js protocol: the
- * '/_next/webpack-hmr' WebSocket and the HMR_MESSAGE_SENT_TO_BROWSER message
- * types. Next can change either in any release, and the failure mode is
+ * The interceptor is coupled to an UNDOCUMENTED Next.js protocol: the HMR
+ * WebSocket ('/_next/webpack-hmr' on next <=16.2, '/_next/hmr?id=…' on
+ * 16.3+) and the HMR_MESSAGE_SENT_TO_BROWSER message types. Next can change either in any release, and the failure mode is
  * silent (filtering just stops, or worse: a NEW reload-triggering message
  * type passes unfiltered to every tab, or a filtered type changes meaning
  * and we wrongly suppress it → stale tabs).
@@ -52,7 +52,15 @@ const TRIAGED: Record<string, { verdict: 'filter-by-route' | 'always-pass'; reas
   },
   middlewareChanges: {
     verdict: 'always-pass',
-    reason: 'no reload in 16.2 client handler (indicator only); middleware fronts every route anyway so scoping is moot',
+    reason: 'no reload in the 16.2/16.3 client handler (bare break); middleware fronts every route anyway so scoping is moot',
+  },
+  staticParamsChanged: {
+    verdict: 'always-pass',
+    reason: 'hmrRefresh when generateStaticParams output changes (new in 16.3) — rare (only dynamic-route param-set edits, not the per-RSC-edit hot channel SCC is), and suppressing it risks stale fallback params; deliberately unfiltered',
+  },
+  requestInsightsUpdate: {
+    verdict: 'always-pass',
+    reason: 'devtools request-insights push (new in 16.3); dispatcher indicator only, no refresh',
   },
   clientChanges: {
     verdict: 'always-pass',
@@ -189,12 +197,19 @@ describe('protocol contract vs installed next', () => {
     }
   })
 
-  test("Next's HMR socket path is still /_next/webpack-hmr (the interceptor's only hook)", () => {
+  test("Next's HMR socket path is one the interceptor hooks (/_next/hmr?id= since 16.3; /_next/webpack-hmr before)", () => {
+    // AUDIT 2026-08-26 (next 16.3.3): the client now connects to
+    // `${getSocketUrl(assetPrefix)}/_next/hmr?id=${self.__next_r}` — the old
+    // /_next/webpack-hmr spelling is gone from web-socket.js. The interceptor
+    // must recognize BOTH generations (peer range is ^16).
     const webSocketClient = readFileSync(
       join(NEXT_DIST, 'client', 'dev', 'hot-reloader', 'app', 'web-socket.js'),
       'utf8'
     )
-    expect(webSocketClient).toContain('/_next/webpack-hmr')
+    expect(webSocketClient).toMatch(/\/_next\/hmr\?id=/)
+    const script = getBootstrapScript({ port: 3002 })
+    expect(script).toContain('/_next/webpack-hmr')
+    expect(script).toContain('/_next/hmr?')
   })
 
   test('addedPage/removedPage still carry data:[route] (the shape our gating parses)', () => {
@@ -220,18 +235,36 @@ describe('protocol contract vs installed next', () => {
     expect(hotReloaderApp).toContain('SERVER_COMPONENT_CHANGES')
   })
 
-  test('serverComponentChanges still carries the HMR refresh-hash cookie side-effect (suppression side-channel)', () => {
-    // KNOWN CONSEQUENCE (audit 2026-07-11): Next's SCC handler sets
-    // document.cookie = NEXT_HMR_REFRESH_HASH_COOKIE = message.hash — the
-    // dev cache key for `use cache` / cacheComponents. Suppressing SCC also
-    // suppresses the cookie advance, so a later router.refresh() (our
-    // catch-up) can be served STALE cached content under the old hash.
-    // Any fix must re-apply the newest suppressed hash before refreshing.
-    // This canary fails when Next moves/renames the mechanism — re-audit then.
+  test('the SCC suppression side-channel matches the installed next (refresh-hash cookie <=16.2; hmrRefresh action 16.3+)', () => {
+    // AUDIT HISTORY. 2026-07-11 (<=16.2): Next's SCC handler set
+    // document.cookie = NEXT_HMR_REFRESH_HASH_COOKIE = message.hash — the dev
+    // cache key for `use cache`; suppressing SCC also suppressed the cookie
+    // advance, so our catch-up re-applies the newest suppressed hash.
+    // 2026-08-26 (16.3.3): that mechanism is GONE — SCC is sent as a bare
+    // { type } (no hash), the handler refreshes via the app-router instance's
+    // hmrRefresh(), and the dev cache-bust rides the hmr-refresh-reducer
+    // inside that action. Our catch-up therefore prefers router.hmrRefresh()
+    // (SmartHMRClient.tsx) and the cookie re-apply only ever engages on
+    // <=16.2 messages. If any assertion here goes red, Next moved the
+    // mechanism AGAIN — re-audit SmartHMRClient.tsx before shipping.
     const hotReloaderApp = readFileSync(
       join(NEXT_DIST, 'client', 'dev', 'hot-reloader', 'app', 'hot-reloader-app.js'),
       'utf8'
     )
-    expect(hotReloaderApp).toMatch(/NEXT_HMR_REFRESH_HASH_COOKIE.*=.*message\.hash|document\.cookie.*HMR_REFRESH_HASH/)
+    expect(hotReloaderApp).not.toMatch(/NEXT_HMR_REFRESH_HASH_COOKIE|__next_hmr_refresh_hash__/)
+    expect(hotReloaderApp).toMatch(/hmrRefresh\(\)/)
+    // The public router instance still exposes hmrRefresh — the hook the
+    // visibility catch-up now calls.
+    const appRouterInstance = readFileSync(
+      join(NEXT_DIST, 'client', 'components', 'app-router-instance.js'),
+      'utf8'
+    )
+    expect(appRouterInstance).toMatch(/hmrRefresh:/)
+    // And the cache-busting transport that replaced the cookie exists.
+    expect(
+      existsSync(
+        join(NEXT_DIST, 'client', 'components', 'router-reducer', 'reducers', 'hmr-refresh-reducer.js')
+      )
+    ).toBe(true)
   })
 })
