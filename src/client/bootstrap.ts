@@ -260,9 +260,10 @@ export function getBootstrapScript(options: {
     // Next <=16.2 connects to /_next/webpack-hmr (one path shared by webpack
     // AND Turbopack); Next 16.3+ connects to /_next/hmr?id=<requestId>.
     var urlStr = typeof url === "string" ? url : url.toString();
+    var hmrSuffixIndex = urlStr.lastIndexOf("/_next/hmr");
     var isHMR = urlStr.indexOf("/_next/webpack-hmr") !== -1 ||
       urlStr.indexOf("/_next/hmr?") !== -1 ||
-      urlStr.lastIndexOf("/_next/hmr") === urlStr.length - 10;
+      (hmrSuffixIndex !== -1 && hmrSuffixIndex === urlStr.length - 10);
 
     if (!isHMR) return ws;
 

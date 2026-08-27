@@ -197,7 +197,7 @@ describe('protocol contract vs installed next', () => {
     }
   })
 
-  test("Next's HMR socket path is one the interceptor hooks (/_next/hmr?id= since 16.3; /_next/webpack-hmr before)", () => {
+  test("the INSTALLED next's HMR socket path (16.3.x: /_next/hmr?id=) is hooked by the interceptor, which also keeps the <=16.2 spelling", () => {
     // AUDIT 2026-08-26 (next 16.3.3): the client now connects to
     // `${getSocketUrl(assetPrefix)}/_next/hmr?id=${self.__next_r}` — the old
     // /_next/webpack-hmr spelling is gone from web-socket.js. The interceptor
@@ -233,6 +233,32 @@ describe('protocol contract vs installed next', () => {
     // if Next starts route-scoping this itself, our filtering must be re-audited
     // (double-filtering could over-suppress).
     expect(hotReloaderApp).toContain('SERVER_COMPONENT_CHANGES')
+  })
+
+  test('the PREMISE still holds: Next broadcasts SCC unscoped and every client refetches (re-audited 2026-08-26 vs 16.3.3)', () => {
+    // This package exists because one server-component edit makes EVERY
+    // connected tab refetch its page. If either assertion goes red, Next has
+    // started scoping updates itself and this package's whole premise must be
+    // re-evaluated (partial redundancy, double-filter risk) before shipping.
+    const hotReloaderTurbopack = readFileSync(
+      join(NEXT_DIST, 'server', 'dev', 'hot-reloader-turbopack.js'),
+      'utf8'
+    )
+    // (a) Next's own admission, verbatim in the dist:
+    expect(hotReloaderTurbopack).toContain(
+      'Each announcement makes every client refetch its page'
+    )
+    // (b) the SCC send is a BARE type — no route/page payload a client could
+    // scope by (the message shape our suppression relies on):
+    expect(hotReloaderTurbopack).toMatch(
+      /type:\s*_hotreloadertypes\.HMR_MESSAGE_SENT_TO_BROWSER\.SERVER_COMPONENT_CHANGES\s*\}\)/
+    )
+    // (c) and no route-scoped-HMR config knob exists to switch on instead:
+    const configSchema = readFileSync(
+      join(NEXT_DIST, 'server', 'config-schema.js'),
+      'utf8'
+    )
+    expect(configSchema).not.toMatch(/scopedHmr|hmrScope|routeScopedHmr/i)
   })
 
   test('the SCC suppression side-channel matches the installed next (refresh-hash cookie <=16.2; hmrRefresh action 16.3+)', () => {

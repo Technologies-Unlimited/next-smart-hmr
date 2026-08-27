@@ -2,6 +2,10 @@
 
 Route-aware Hot Module Replacement for Next.js. When you edit a file, only the browser tabs viewing affected routes refresh. All other tabs stay untouched.
 
+The package has grown a second job: **honest per-route First Load JS numbers for Turbopack builds** (`smart-hmr bundle-stats` / `smart-hmr next-smart-build`) — see [Per-route First Load JS](#per-route-first-load-js-bundle-stats).
+
+Supports Next 16 across both dev-protocol generations (≤16.2 `/_next/webpack-hmr`, 16.3+ `/_next/hmr`) — see [Protocol coupling](#protocol-coupling-and-the-drift-canary).
+
 ## The Problem
 
 Next.js broadcasts HMR updates to **every** connected browser tab. If you have 10 tabs open while developing, editing a single component causes all 10 tabs to hard-refresh. This loses component state, triggers redundant API calls, and wastes time.
@@ -140,9 +144,31 @@ The failure direction that matters is a tab going SILENTLY STALE (suppressing an
 - **Sequence numbers**: broadcasts carry a monotonic `seq`; a gap tells the client its knowledge is incomplete and filtering degrades to pass-through until fresh knowledge arrives.
 - **Unresolved-import retry**: files referenced before they exist (same-batch scaffolds, delete-then-recreate) reconnect their edges the moment they appear.
 - **Root config files** (`.env*`, `next.config.*`, `tsconfig.json`) broadcast `'*'` — Next global-invalidates on them and every tab must react.
-- **Refresh-hash forwarding**: suppressed updates record Next's HMR refresh hash and re-apply it before the catch-up refresh, so `use cache` dev content can't stay keyed to a stale hash.
+- **Refresh-hash forwarding** (Next ≤16.2): suppressed updates record Next's HMR refresh hash and re-apply the `__next_hmr_refresh_hash__` cookie before the catch-up refresh, so `use cache` dev content can't stay keyed to a stale hash. On Next 16.3+ that cookie mechanism is gone — the catch-up instead calls the router's dev `hmrRefresh()` action (exactly what the suppressed update would have run), which carries the cache-bust itself.
 
 One Next behavior to know about: `experimental.serverComponentsHmrCache` (default on) caches fetches across HMR refreshes until a navigation/full reload. If your dev workflow needs every refresh to hit live data, disable it in `next.config` — the tool cannot compensate for it.
+
+### Protocol coupling (and the drift canary)
+
+The interceptor is coupled to an **undocumented** Next.js dev protocol: the HMR WebSocket path and the `HMR_MESSAGE_SENT_TO_BROWSER` message types. Next can change either in any release, and the failure mode is silent (filtering just stops — fail-open — or a new reload-triggering type passes unfiltered). So `tests/protocol-contract.test.ts` enumerates the protocol **from the installed `next` package** and fails on any member that hasn't been explicitly triaged. Upgrading `next` re-audits the protocol for free: red means a human re-verifies before shipping.
+
+The Next 16.3 upgrade exercised this exactly as designed (3 canaries went red):
+
+- The socket path moved from `/_next/webpack-hmr` to `/_next/hmr?id=<requestId>`. The interceptor recognizes both generations.
+- The `__next_hmr_refresh_hash__` cookie side-effect is gone; the dev cache-bust now rides the router's `hmrRefresh()` action, which the visibility catch-up now calls.
+- Two new message types (`staticParamsChanged`, `requestInsightsUpdate`) were triaged.
+
+**Is the package still needed?** Re-audited against 16.3.3: yes, unchanged. Next still broadcasts `serverComponentChanges` to **every** connected client with no route payload, and every client responds with a full page refetch — its own source says *"Each announcement makes every client refetch its page."* There is no route-scoping config knob. A canary pins this premise, so if Next ever starts scoping updates itself, the suite goes red and the package gets re-evaluated instead of double-filtering.
+
+## Per-route First Load JS (bundle stats)
+
+Next 16 stopped printing per-route First Load JS for Turbopack builds. `smart-hmr bundle-stats [distDir]` (or `smart-hmr next-smart-build`, which builds first) reconstructs the numbers from the build manifests:
+
+- Reconstructs each route's First Load JS from `build-manifest` + client-reference manifests (chunk paths are URL-decoded before stat-ing; `/_next/`-prefixed spellings are stripped segment-anchored and set-unioned so a chunk counted under both spellings counts once).
+- Prefers Next's native `entryJSFiles` union when present.
+- Mirrors the result to `<distDir>/diagnostics/route-bundle-stats.json` as `{ warning?, routes: [...] }`, with each route carrying both `firstLoadUncompressedJsBytes` and the `firstLoadJs` alias.
+- **Red-flags fabrication**: if ≥100 routes share one identical size (the signature of a measurement collapse), a `warning` field is written into the JSON and printed to stderr instead of letting a consumer read the collapse as truth.
+- Numbers are **uncompressed** bytes (gzip is roughly a quarter of that).
 
 ## Configuration
 
@@ -154,6 +180,10 @@ smart-hmr [options] <next-command> [next-options]
 smart-hmr next dev                    # zero config
 smart-hmr --verbose next dev          # debug logging
 smart-hmr --port 3003 next dev        # custom watcher port
+smart-hmr next-smart-dev              # with next-smart-runner
+smart-hmr next-smart-build            # build, then print per-route First Load JS
+smart-hmr bundle-stats                # print First Load JS for the last build
+smart-hmr bundle-stats .next-test     # sizes for a specific distDir
 ```
 
 ### Environment Variables
@@ -249,7 +279,7 @@ Tested on a production Next.js 16 app with 2,301 source files and 362 routes:
 ## Requirements
 
 - **Runtime**: [Bun](https://bun.sh) >= 1.0 (for the watcher CLI)
-- **Next.js**: 16+
+- **Next.js**: 16+ — both dev-protocol generations supported (≤16.2 and 16.3+)
 - **React**: 19+
 - **App Router** (Pages Router is not supported)
 
