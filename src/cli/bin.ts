@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { spawn } from 'node:child_process'
+import { constants } from 'node:os'
 import { resolve } from 'node:path'
 import { startWatcher } from '../server/watcher.js'
 import { printBundleStats } from '../server/bundle-stats.js'
@@ -137,8 +138,9 @@ async function main() {
     process.exit(code ?? 0)
   }
 
-  child.on('exit', async (code) => {
-    const exitCode = code ?? 0
+  child.on('exit', async (code, signal) => {
+    // A child ended by a signal has no exit code. Report it the way a shell does, never as success.
+    const exitCode = code ?? 128 + (signal ? constants.signals[signal] : 0)
     if (buildMode && exitCode === 0) {
       try {
         await printBundleStats(rootDir)
@@ -154,8 +156,9 @@ async function main() {
     cleanup(1)
   })
 
-  process.on('SIGINT', () => cleanup(0))
-  process.on('SIGTERM', () => cleanup(0))
+  // Stopping a dev server is a normal end; a build stopped part-way is not a build.
+  process.on('SIGINT', () => cleanup(buildMode ? 128 + constants.signals.SIGINT : 0))
+  process.on('SIGTERM', () => cleanup(buildMode ? 128 + constants.signals.SIGTERM : 0))
 
   // A watcher crash must NEVER take the dev server down with it (audit D17):
   // log, drop to graceful degradation, and try to restart the watcher once
