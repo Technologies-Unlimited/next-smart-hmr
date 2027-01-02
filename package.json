@@ -1,10 +1,10 @@
 {
   "name": "next-smart-hmr",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Route-aware HMR for Next.js — only affected tabs refresh",
   "type": "module",
   "bin": {
-    "smart-hmr": "./dist/cli/bin.js"
+    "smart-hmr": "dist/cli/bin.js"
   },
   "exports": {
     ".": {
@@ -28,11 +28,11 @@
     "react": "^19"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.0",
-    "@types/react": "^19.2.18",
-    "next": "^16.3.3",
-    "react": "^19.2.8",
-    "typescript": "^7.0.2"
+    "@types/bun": "^1.5.0",
+    "@types/react": "^19.3.4",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "typescript": "^7.1.2"
   },
   "keywords": [
     "nextjs",
@@ -55,7 +55,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Technologies-Unlimited/next-smart-hmr.git"
+    "url": "git+https://github.com/Technologies-Unlimited/next-smart-hmr.git"
   },
   "homepage": "https://github.com/Technologies-Unlimited/next-smart-hmr#readme",
   "bugs": {

@@ -158,7 +158,9 @@ The Next 16.3 upgrade exercised this exactly as designed (3 canaries went red):
 - The `__next_hmr_refresh_hash__` cookie side-effect is gone; the dev cache-bust now rides the router's `hmrRefresh()` action, which the visibility catch-up now calls.
 - Two new message types (`staticParamsChanged`, `requestInsightsUpdate`) were triaged.
 
-**Is the package still needed?** Re-audited against 16.3.3: yes, unchanged. Next still broadcasts `serverComponentChanges` to **every** connected client with no route payload, and every client responds with a full page refetch — its own source says *"Each announcement makes every client refetch its page."* There is no route-scoping config knob. A canary pins this premise, so if Next ever starts scoping updates itself, the suite goes red and the package gets re-evaluated instead of double-filtering.
+Next 16.5 added three more (`vulnerabilityInsight`, `versionInfo`, `runtimeErrors`). They only inform the dev tools, so they pass through.
+
+**Is the package still needed?** Re-audited against 16.5.3: yes, unchanged. Next still broadcasts `serverComponentChanges` to **every** connected client with no route payload, and every client responds with a full page refetch — its own source says *"Each announcement makes every client refetch its page."* There is no route-scoping config knob. A canary pins this premise, so if Next ever starts scoping updates itself, the suite goes red and the package gets re-evaluated instead of double-filtering.
 
 ## Per-route First Load JS (bundle stats)
 
