@@ -4,7 +4,7 @@
   "description": "Route-aware HMR for Next.js — only affected tabs refresh",
   "type": "module",
   "bin": {
-    "smart-hmr": "./dist/cli/bin.js"
+    "smart-hmr": "dist/cli/bin.js"
   },
   "exports": {
     ".": {
@@ -55,7 +55,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Technologies-Unlimited/next-smart-hmr.git"
+    "url": "git+https://github.com/Technologies-Unlimited/next-smart-hmr.git"
   },
   "homepage": "https://github.com/Technologies-Unlimited/next-smart-hmr#readme",
   "bugs": {

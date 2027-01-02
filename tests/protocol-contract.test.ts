@@ -247,7 +247,7 @@ describe('protocol contract vs installed next', () => {
     expect(hotReloaderApp).toContain('SERVER_COMPONENT_CHANGES')
   })
 
-  test('the PREMISE still holds: Next broadcasts SCC unscoped and every client refetches (re-audited 2026-08-26 vs 16.3.3)', () => {
+  test('the PREMISE still holds: Next broadcasts SCC unscoped and every client refetches (re-audited 2027-01-02 vs 16.5.3)', () => {
     // This package exists because one server-component edit makes EVERY
     // connected tab refetch its page. If either assertion goes red, Next has
     // started scoping updates itself and this package's whole premise must be
