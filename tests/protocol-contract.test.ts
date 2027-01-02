@@ -62,6 +62,18 @@ const TRIAGED: Record<string, { verdict: 'filter-by-route' | 'always-pass'; reas
     verdict: 'always-pass',
     reason: 'devtools request-insights push (new in 16.3); dispatcher indicator only, no refresh',
   },
+  vulnerabilityInsight: {
+    verdict: 'always-pass',
+    reason: 'devtools security notice for the installed next (new by 16.5); dispatcher indicator only, no refresh',
+  },
+  versionInfo: {
+    verdict: 'always-pass',
+    reason: 'devtools installed-version notice (new by 16.5); dispatcher indicator only, no refresh',
+  },
+  runtimeErrors: {
+    verdict: 'always-pass',
+    reason: 'runtime error state for outside HMR observers (new by 16.5); the app router client handler returns without acting on it',
+  },
   clientChanges: {
     verdict: 'always-pass',
     reason: 'webpack-mode only fast-refresh signal; Turbopack path unused; per-tab applied',
